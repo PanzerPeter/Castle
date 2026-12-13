@@ -1,0 +1,58 @@
+import random
+
+import chess
+import numpy as np
+
+from castle.encode import GLOB_NAMES, POLICY_SIZE, encode, index_move, move_index
+
+
+def test_attack_counts_match_python_chess_both_sides():
+    b = chess.Board("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4")
+    e = encode(b)
+    for s in chess.SQUARES:
+        assert e.sq[s, 1] == len(b.attackers(chess.WHITE, s))
+        assert e.sq[s, 2] == len(b.attackers(chess.BLACK, s))
+    b.push_san("Qxf7+")  # black to move: board is mirrored, "own" = black
+    e = encode(b)
+    for s in chess.SQUARES:
+        assert e.sq[s ^ 56, 1] == len(b.attackers(chess.BLACK, s))
+        assert e.sq[s ^ 56, 2] == len(b.attackers(chess.WHITE, s))
+    assert e.glob[GLOB_NAMES.index("in_check")] == 1
+
+
+def test_move_index_roundtrip_random_games():
+    rng = random.Random(1)
+    for _ in range(30):
+        b = chess.Board()
+        while not b.is_game_over() and b.ply() < 150:
+            e = encode(b)
+            assert len(set(e.idx.tolist())) == len(e.moves)
+            assert e.idx.max() < POLICY_SIZE
+            for m, i in zip(e.moves, e.idx):
+                assert move_index(m, b.turn) == i
+                assert index_move(int(i), b) == m
+            b.push(rng.choice(e.moves))
+
+
+def test_underpromotions_are_distinct():
+    b = chess.Board("8/P6k/8/8/8/8/8/K7 w - - 0 1")
+    e = encode(b)
+    promos = {m.promotion: i for m, i in zip(e.moves, e.idx) if m.from_square == chess.A7}
+    assert set(promos) == {chess.QUEEN, chess.ROOK, chess.BISHOP, chess.KNIGHT}
+    assert promos[chess.QUEEN] == chess.A7 * 64 + chess.A8
+    assert all(promos[p] >= 4096 for p in (chess.ROOK, chess.BISHOP, chess.KNIGHT))
+
+
+def test_color_symmetry():
+    """A position and its colour-flipped mirror encode identically."""
+    b = chess.Board("r1bqkb1r/pppp1ppp/2n2n2/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4")
+    e1, e2 = encode(b), encode(b.mirror())
+    assert np.array_equal(e1.sq, e2.sq) and np.array_equal(e1.glob, e2.glob)
+    assert sorted(e1.idx.tolist()) == sorted(e2.idx.tolist())
+
+
+def test_hanging_and_pins():
+    b = chess.Board("4k3/8/8/8/1b6/8/3N4/4K3 w - - 0 1")  # knight on d2 pinned by the bishop
+    e = encode(b)
+    assert e.sq[chess.D2, 5] == 1  # pinned
+    assert e.sq[chess.B4, 6] == 0  # bishop is attacked? no: knight is pinned but still "attacks"

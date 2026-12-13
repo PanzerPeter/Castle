@@ -1,0 +1,46 @@
+[project]
+name = "castle"
+version = "0.1.0"
+description = "CASTLE: council of analyst heads on a square-token transformer, with PUCT search"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "zstandard>=0.23",
+    "chess>=1.11",
+    "numpy>=2.1",
+    "torch>=2.9",
+    "tqdm>=4.70.1",
+    "tensorboard>=2.22.0",
+]
+
+[project.scripts]
+castle-prep = "castle.data:main"
+castle-train = "castle.train:main"
+castle-selfplay = "castle.selfplay:main"
+castle-match = "castle.match:main"
+castle-uci = "castle.uci:main"
+castle-web = "castle.web:main"
+castle-bench = "castle.bench:main"
+
+[dependency-groups]
+dev = ["flake8>=7", "mypy>=1.13", "pytest>=8"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[build-system]
+requires = ["uv_build>=0.8,<0.12"]
+build-backend = "uv_build"
+
+[tool.mypy]
+strict = true
+ignore_missing_imports = true
+# torch's Tensor.backward / unique are untyped; returning Any from numpy is routine
+disallow_untyped_calls = false
+warn_return_any = false

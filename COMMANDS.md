@@ -1,0 +1,43 @@
+# Commands, in order
+
+Default arguments only. Every option is described in README.md.
+
+# 1. Install dependencies into .venv
+uv sync
+
+# 2. Download Stockfish, the opponent used for Elo measurement
+mkdir -p tools && cd tools
+curl -LO https://github.com/official-stockfish/Stockfish/releases/download/sf_19/stockfish-linux-x86-64-universal.tar.gz
+tar xzf stockfish-linux-x86-64-universal.tar.gz
+cd ..
+
+# 3. Download the Lichess evaluation dump (about 420M annotated positions)
+mkdir -p data
+curl -L -o data/lichess_db_eval.jsonl.zst https://database.lichess.org/lichess_db_eval.jsonl.zst
+
+# 4. Prepare training shards (uniform 8 % sample, 30M positions)
+uv run castle-prep
+
+# 5. Measure training and inference throughput on this machine
+uv run castle-bench
+
+# 6. Supervised training (about 11 h on the RTX 5070)
+uv run castle-train
+
+# 7. Measure strength against Stockfish
+uv run castle-match ladder checkpoints/sup/latest.pt
+
+# 8. Keep a copy of the supervised model before RL
+cp checkpoints/sup/latest.pt checkpoints/sup_200k.pt
+
+# 9. Self-play RL loop (Ctrl+C is safe, rerun the same command to resume; live boards at http://127.0.0.1:8001)
+uv run castle-selfplay loop --watch
+
+# 10. Compare the RL model against the supervised one
+uv run castle-match arena rl/best.pt checkpoints/sup_200k.pt --games 100
+
+# 11. Play the engine in the browser at http://127.0.0.1:8000
+uv run castle-web --ckpt rl/best.pt
+
+# 12. Use the engine in a UCI GUI (Cute Chess, Arena, lichess-bot)
+.venv/bin/castle-uci --ckpt /abs/path/to/rl/best.pt
