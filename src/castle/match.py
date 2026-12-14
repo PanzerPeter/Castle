@@ -116,7 +116,8 @@ class MatchSpec:
     b_ckpt: str | None = None
     b_playouts: int = 0
     b_elo: int | None = None
-    stockfish: str | None = None
+    stockfish: str | None = None  # any UCI engine path
+    b_full: bool = False  # play the engine at full strength; b_elo is then its known rating
     sf_movetime: float = 0.1
     device: str = "cuda"
     concurrent: int = 16  # games per worker played at once
@@ -150,10 +151,12 @@ def _worker(spec: MatchSpec) -> list[tuple[float, str]]:
         assert spec.stockfish, "need a stockfish path"
     playouts = {True: spec.a_playouts, False: spec.b_playouts}
     names = {True: "A:" + Path(spec.a_ckpt).stem,
-             False: "B:" + Path(spec.b_ckpt).stem if spec.b_ckpt else f"sf{spec.b_elo}"}
+             False: "B:" + Path(spec.b_ckpt).stem if spec.b_ckpt
+             else f"{Path(spec.stockfish or '').name}@{spec.b_elo}" if spec.b_full else f"sf{spec.b_elo}"}
     cfg = SearchConfig(leaves_per_step=8)
     conc = max(1, min(spec.concurrent, len(spec.games)))
-    engines = [] if spec.b_ckpt else [UCIPlayer(spec.stockfish or "", spec.b_elo, spec.sf_movetime)
+    engines = [] if spec.b_ckpt else [UCIPlayer(spec.stockfish or "", None if spec.b_full else spec.b_elo,
+                                                spec.sf_movetime)
                                       for _ in range(conc)]
     pool = ThreadPoolExecutor(conc)
     todo = list(enumerate(spec.games))[::-1]
@@ -258,8 +261,11 @@ def main() -> None:
     lad = sub.add_parser("ladder", help="network vs Stockfish at several UCI_Elo levels")
     lad.add_argument("ckpt")
     lad.add_argument("--stockfish", default="tools/stockfish/stockfish-linux-x86-64-universal")
-    lad.add_argument("--elos", type=int, nargs="+", default=[3190])
-    lad.add_argument("--movetime", type=float, default=0.1, help="Stockfish seconds per move")
+    lad.add_argument("--elos", type=int, nargs="*", default=[3190])
+    lad.add_argument("--anchor", action="append", default=[], metavar="PATH=ELO",
+                     help="full-strength UCI engine with a known rating (e.g. CCRL), repeatable")
+    # UCI_Elo is calibrated at 120s+1s, which is about 2-3 s per move.
+    lad.add_argument("--movetime", type=float, default=2.0, help="engine seconds per move")
     # workers x concurrent Stockfish processes think at once; keep it under the core
     # count or the wall-clock movetime gets less CPU and the Elo reads high.
     lad.add_argument("--concurrent", type=int, default=4, help="games per worker played at once")
@@ -283,8 +289,15 @@ def main() -> None:
     summ: list[tuple[str, object]] = []
     if args.cmd == "ladder":
         levels = []
-        for elo in args.elos:
-            spec = MatchSpec(args.ckpt, args.playouts, b_elo=elo, stockfish=args.stockfish,
+        opps = [(f"Stockfish {e}", args.stockfish, e, False) for e in args.elos]
+        for a in args.anchor:
+            path, _, elo = a.rpartition("=")
+            opps.append((f"{Path(path).name} ({elo})", path, int(elo), True))
+        for _, path, _, _ in opps:
+            if not Path(path).is_file():
+                raise SystemExit(f"engine not found: {path}")
+        for label, path, elo, full in opps:
+            spec = MatchSpec(args.ckpt, args.playouts, b_elo=elo, stockfish=path, b_full=full,
                              sf_movetime=args.movetime, device=args.device,
                              concurrent=args.concurrent)
             res = run_match(spec, args.games, args.workers)
@@ -292,8 +305,8 @@ def main() -> None:
             pgns += [g for _, g in res]
             d, ci = elo_diff(s / len(res), len(res))
             line = f"{s}/{len(res)} ({100 * s / len(res):.1f} %) -> {elo + d:.0f} +/- {ci:.0f}"
-            print(f"vs SF {elo}: {line}", flush=True)
-            summ.append((f"vs Stockfish {elo}", line))
+            print(f"vs {label}: {line}", flush=True)
+            summ.append((f"vs {label}", line))
             levels.append((float(elo), s, len(res)))
         e, lo, hi = elo_mle(levels)
         summ.append(("pooled Elo", f"{e:.0f} (95 % {lo:.0f}..{hi:.0f})"))

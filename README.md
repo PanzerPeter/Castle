@@ -17,19 +17,19 @@ Design notes, rationale and measurements are in [details.md](details.md). [COMMA
 
 ## Results
 
-This is the supervised checkpoint (`checkpoints/sup/latest.pt`, no RL yet) against Stockfish 19 at `UCI_Elo 3190`, the strongest level Stockfish allows when its strength is limited. The match was 120 games. Each opening was played once with each colour, CASTLE searched 400 playouts per move and Stockfish got 0.1 s per move:
+This is the self-play RL checkpoint (`rl/best.pt`) against Stockfish 19 at `UCI_Elo 3190`, the strongest level Stockfish allows when its strength is limited, and against full-strength stash-bot as a second anchor at 3130. Each match was 400 games. Each opening was played once with each colour, CASTLE searched 400 playouts per move and the opponents got 2 s per move:
 
 ```
-$ uv run castle-match ladder checkpoints/sup/latest.pt --elos 3190 --games 120
+$ uv run castle-match ladder rl/best.pt --elos 3190 \
+    --anchor tools/stash/src/stash-bot=3130 --movetime 2 --games 400
 
-  vs Stockfish 3190  62.5/120 (52.1 %) -> 3204 +/- 62
-  pooled Elo         3204 (95 % 3143..3267)
-  wall time          16m 03s
+  vs Stockfish 3190    181.0/400 (45.2 %) -> 3157 +/- 34
+  vs stash-bot (3130)  259.5/400 (64.9 %) -> 3237 +/- 36
+  pooled Elo           3196 (95 % 3172..3219)
+  wall time            3h 29m 05s
 ```
 
-Stockfish calibrates `UCI_Elo` at longer time controls, so this number means about 3200 on Stockfish's own scale at these match settings. It is not a CCRL or FIDE rating.
-
-Results after self-play RL are coming soon.
+Stockfish calibrates `UCI_Elo` at 120 s + 1 s, about 2 to 3 s per move, so the Stockfish number is close to its own scale. The stash-bot anchor uses that engine's published rating. Neither is a FIDE rating.
 
 ## Setup
 
