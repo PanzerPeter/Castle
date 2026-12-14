@@ -131,7 +131,7 @@ L = CE(policy_masked, soft target)            1.0
 ## 9. Interface
 
 - **UCI** (`castle-uci`): `go nodes`/`movetime`/clocks/`infinite` and `stop`, tree reuse between moves, and `info` lines with WDL and a cp score using Leela's mapping.
-- **Browser UI** (`castle-web`): stdlib HTTP server plus chessboard.js. No extra dependencies.
+- **Browser UI** (`castle-web`): Flask app (templates/play.html, static/play.*) with chessground and chess.js from a CDN.
 
 ## 10. Build order and status
 

@@ -143,7 +143,7 @@ Add `--watch` (or `--watch 9000`) to `loop` or `generate` to serve a live view o
 
 ```bash
 # browser UI
-uv run castle-web --ckpt checkpoints/sup/latest.pt          # http://127.0.0.1:8000
+uv run castle-web --ckpt checkpoints/sup/latest.pt          # Flask, http://127.0.0.1:8000
 
 # UCI engine (Cute Chess, Arena, BanksiaGUI, cutechess-cli, lichess-bot)
 .venv/bin/castle-uci --ckpt /abs/path/checkpoints/sup/latest.pt

@@ -1,4 +1,4 @@
-"""Browser UIs (stdlib HTTP server, board and rules from CDN).
+"""Browser UIs (Flask play page, stdlib live view, board and rules from CDN).
 
     castle-web --ckpt checkpoints/sup/latest.pt    play the engine, http://127.0.0.1:8000
     castle-selfplay loop ... --watch               live self-play boards, http://127.0.0.1:8001
@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 import chess
+from flask import Flask, jsonify, render_template, request
 
 
 _HEAD = """<!doctype html>
@@ -40,131 +42,6 @@ _HEAD = """<!doctype html>
  .wdl i{display:block;height:100%;transition:width .3s} .wdl .w{background:var(--win)}
  .wdl .d{background:#77797d} .wdl .l{background:#0b0b0c}
 </style></head><body>
-"""
-
-PLAY_PAGE = _HEAD.replace("{title}", "CASTLE") + r"""<style>
- main{display:flex;gap:18px;justify-content:center;align-items:flex-start;padding:28px 18px;flex-wrap:wrap}
- .stage{display:flex;gap:10px} #board{width:min(640px,86vw,calc(100vh - 80px))}
- .evalbar{width:14px;border-radius:7px;background:var(--loss);position:relative;overflow:hidden}
- .evalbar div{position:absolute;left:0;right:0;bottom:0;background:var(--win);transition:height .4s ease}
- .evalbar.flip div{top:0;bottom:auto}
- aside{width:330px;display:flex;flex-direction:column;gap:12px}
- .row{display:flex;gap:8px;flex-wrap:wrap} .row>*{flex:1}
- #status{font-weight:600;display:flex;align-items:center;gap:8px}
- .spin{width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;
-  animation:sp 0.8s linear infinite;display:none} .busy .spin{display:inline-block} @keyframes sp{to{transform:rotate(1turn)}}
- .stat{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin-top:10px;font-size:13px}
- #pv{word-break:break-word} button{white-space:nowrap} .card:has(#moves:empty){display:none}
- #moves{display:grid;grid-template-columns:36px 1fr 1fr;gap:2px 6px;max-height:300px;overflow:auto;font-size:13px}
- #moves .n{color:var(--mute)} #moves .cur{color:var(--accent);font-weight:600}
- label{display:flex;justify-content:space-between;align-items:center;gap:10px}
- #promo{position:absolute;inset:0;background:#000a;display:none;align-items:center;justify-content:center;z-index:5}
- #promo div{display:flex;gap:8px;background:var(--panel);padding:10px;border-radius:12px;border:1px solid var(--line)}
- #promo piece{position:static;display:block;width:64px;height:64px;cursor:pointer;border-radius:8px;
-  background-color:var(--panel2);background-size:cover}
- #promo piece:hover{background-color:var(--accent)}
-</style>
-<main>
- <div class="stage">
-  <div class="evalbar" id="evalbar" title="engine evaluation"><div id="evalfill" style="height:50%"></div></div>
-  <div class="board" id="board"><div class="cg" id="cg"></div><div id="promo" class="cg-wrap"><div id="promoPieces"></div></div></div>
- </div>
- <aside>
-  <div class="card"><h1><span>CASTLE</span></h1>
-   <div class="row" style="margin-top:12px"><button class="primary" onclick="newGame('w')">Play white</button>
-    <button onclick="newGame('b')">Play black</button></div>
-   <div class="row" style="margin-top:8px"><button id="undoBtn" onclick="undo()">Undo</button>
-    <button onclick="flip()">Flip</button><button id="goBtn" onclick="engineMove()">Engine move</button></div>
-  </div>
-  <div class="card"><label>Playouts <input id="playouts" type="number" value="800" min="1" step="100" style="width:110px"></label></div>
-  <div class="card" id="statusCard"><div id="status"><span class="spin"></span><span id="statusText">Your move.</span></div>
-   <div class="wdl" style="margin-top:10px" title="engine win / draw / loss, white's view">
-    <i class="w" id="w" style="width:33%"></i><i class="d" id="d" style="width:34%"></i><i class="l" id="l" style="width:33%"></i></div>
-   <div class="stat"><span class="mute">eval</span><span class="mono" id="cp">-</span>
-    <span class="mute">nodes</span><span class="mono" id="nodes">-</span>
-    <span class="mute">pv</span><span class="mono" id="pv">-</span></div>
-  </div>
-  <div class="card"><div id="moves" class="mono"></div></div>
- </aside>
-</main>
-<script type="module">
-import {Chessground} from "https://esm.sh/chessground@9.2.1";
-import {Chess} from "https://esm.sh/chess.js@1.4.0";
-const $ = id => document.getElementById(id);
-const game = new Chess(); let human = 'w', busy = false, lastMove;
-const color = c => c === 'w' ? 'white' : 'black';
-const cg = Chessground($('cg'), {movable: {free: false, showDests: true, events: {after: onUser}},
-  premovable: {enabled: false}, highlight: {lastMove: true, check: true}, animation: {duration: 180}});
-function dests(){
-  const m = new Map();
-  if (busy || game.isGameOver() || game.turn() !== human) return m;
-  for (const mv of game.moves({verbose: true})) m.set(mv.from, [...(m.get(mv.from) || []), mv.to]);
-  return m;
-}
-function sync(){
-  cg.set({fen: game.fen(), turnColor: color(game.turn()), check: game.inCheck(), lastMove,
-          movable: {color: color(human), dests: dests()}});
-  const h = game.history(); let html = '';
-  for (let i = 0; i < h.length; i += 2)
-    html += `<span class="n">${i/2+1}.</span><span${i===h.length-1?' class="cur"':''}>${h[i]}</span>`
-          + `<span${i+1===h.length-1?' class="cur"':''}>${h[i+1]||''}</span>`;
-  $('moves').innerHTML = html; $('moves').scrollTop = 1e9;
-  const st = game.isCheckmate() ? (game.turn() === human ? 'Checkmate, engine wins.' : 'Checkmate, you win.')
-    : game.isStalemate() ? 'Stalemate.' : game.isThreefoldRepetition() ? 'Draw by repetition.'
-    : game.isInsufficientMaterial() ? 'Draw, insufficient material.' : game.isDraw() ? 'Draw.'
-    : busy ? 'Engine thinking' : game.turn() === human ? 'Your move.' : 'Engine to move.';
-  $('statusText').textContent = st; $('statusCard').classList.toggle('busy', busy);
-  $('undoBtn').disabled = busy; $('goBtn').disabled = busy || game.isGameOver();
-}
-function onUser(from, to){
-  const p = game.get(from);
-  if (p && p.type === 'p' && (to[1] === '8' || to[1] === '1')) return askPromo(from, to);
-  play(from, to);
-}
-function askPromo(from, to){
-  const box = $('promoPieces'); box.innerHTML = '';
-  for (const r of ['queen', 'rook', 'bishop', 'knight']){
-    const el = document.createElement('piece'); el.className = `${color(human)} ${r}`;
-    el.onclick = () => { $('promo').style.display = 'none'; play(from, to, r === 'knight' ? 'n' : r[0]); };
-    box.appendChild(el);
-  }
-  $('promo').style.display = 'flex';
-}
-function play(from, to, promotion){
-  try { game.move({from, to, promotion}); } catch { sync(); return; }
-  lastMove = [from, to]; sync(); setTimeout(engineMove, 30);
-}
-async function engineMove(){
-  if (busy || game.isGameOver()) return; busy = true; sync();
-  let j;
-  try {
-    const r = await fetch('/api/move', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({moves: game.history({verbose: true}).map(m => m.lan), playouts: +$('playouts').value})});
-    j = await r.json();
-  } catch (e) { j = {error: 'server unreachable'}; }
-  busy = false;
-  if (j.error){ sync(); $('statusText').textContent = j.error; return; }
-  const u = j.move, m = game.move({from: u.slice(0,2), to: u.slice(2,4), promotion: u[4]}); lastMove = [m.from, m.to];
-  const w = j.wdl_white; ['w','d','l'].forEach((k, i) => $(k).style.width = (100 * w[i]) + '%');
-  $('evalfill').style.height = (100 * (w[0] + w[1] / 2)) + '%';
-  $('cp').textContent = (j.cp_white > 0 ? '+' : '') + (j.cp_white / 100).toFixed(2);
-  $('nodes').textContent = j.nodes.toLocaleString(); $('pv').textContent = j.pv;
-  sync();
-}
-function newGame(side){
-  if (busy) return; human = side; game.reset(); lastMove = undefined;
-  cg.set({orientation: color(side)}); $('evalbar').classList.toggle('flip', side === 'b');
-  $('evalfill').style.height = '50%'; ['cp','nodes','pv'].forEach(k => $(k).textContent = '-');
-  sync(); if (side === 'b') setTimeout(engineMove, 30);
-}
-function undo(){
-  if (busy) return; game.undo(); if (game.turn() !== human) game.undo();
-  const h = game.history({verbose: true}); lastMove = h.length ? [h.at(-1).from, h.at(-1).to] : undefined; sync();
-}
-function flip(){ cg.toggleOrientation(); $('evalbar').classList.toggle('flip'); }
-Object.assign(window, {newGame, undo, flip, engineMove});
-sync();
-</script></body></html>
 """
 
 WATCH_PAGE = _HEAD.replace("{title}", "CASTLE self-play") + r"""<style>
@@ -340,40 +217,23 @@ class EngineService:
                 "pv": board.variation_san(t.principal_variation(8))}
 
 
-def make_handler(service: EngineService) -> type[BaseHTTPRequestHandler]:
-    class Handler(BaseHTTPRequestHandler):
-        def _send(self, code: int, body: bytes, ctype: str) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+def make_app(service: EngineService) -> Flask:
+    app = Flask(__name__)
 
-        def do_GET(self) -> None:  # noqa: N802
-            if self.path in ("/", "/index.html"):
-                self._send(200, PLAY_PAGE.encode(), "text/html; charset=utf-8")
-            else:
-                self._send(404, b"not found", "text/plain")
+    @app.get("/")
+    def index() -> str:
+        return render_template("play.html")
 
-        def do_POST(self) -> None:  # noqa: N802
-            if self.path != "/api/move":
-                self._send(404, b"not found", "text/plain")
-                return
-            try:
-                n = int(self.headers.get("Content-Length", "0"))
-                if n > 100_000:
-                    raise ValueError("request too large")
-                req = json.loads(self.rfile.read(n))
-                moves = [str(m) for m in req.get("moves", [])][:1000]
-                res = service.move(moves, int(req.get("playouts", 800)))
-                self._send(200, json.dumps(res).encode(), "application/json")
-            except (ValueError, KeyError, TypeError) as e:
-                self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
+    @app.post("/api/move")
+    def move() -> Any:
+        req = request.get_json(silent=True) or {}
+        try:
+            moves = [str(m) for m in req.get("moves", [])][:1000]
+            return jsonify(service.move(moves, int(req.get("playouts", 800))))
+        except (ValueError, KeyError, TypeError) as e:
+            return jsonify({"error": str(e)}), 400
 
-        def log_message(self, format: str, *args: Any) -> None:
-            pass
-
-    return Handler
+    return app
 
 
 def read_live(live: Path) -> dict[str, Any]:
@@ -438,9 +298,9 @@ def main() -> None:
     ap.add_argument("--max-playouts", type=int, default=20000)
     args = ap.parse_args()
     service = EngineService(args.ckpt, args.device, args.max_playouts)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(service))
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
     print(f"open http://{args.host}:{args.port}")
-    server.serve_forever()
+    make_app(service).run(args.host, args.port, threaded=True)
 
 
 if __name__ == "__main__":

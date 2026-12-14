@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>CASTLE</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/chessground@9.2.1/assets/chessground.base.css">
+<link rel="stylesheet" href="https://unpkg.com/chessground@9.2.1/assets/chessground.brown.css">
+<link rel="stylesheet" href="https://unpkg.com/chessground@9.2.1/assets/chessground.cburnett.css">
+<link rel="stylesheet" href="{{ url_for('static', filename='play.css') }}">
+</head><body>
+<header>
+ <div class="logo">&#9822; <b>CASTLE</b><span class="mute">council of analyst heads</span></div>
+ <div class="mute" id="net">engine ready</div>
+</header>
+<main>
+ <section class="stage">
+  <div class="tag" id="engTag"><span class="dot"></span><span>Engine</span><span class="spin"></span></div>
+  <div class="boardrow">
+   <div class="evalbar" id="evalbar" title="engine evaluation"><div id="evalfill" style="height:50%"></div></div>
+   <div class="board" id="board"><div class="cg" id="cg"></div>
+    <div id="promo" class="cg-wrap"><div id="promoPieces"></div></div>
+    <div id="banner"></div></div>
+  </div>
+  <div class="tag" id="youTag"><span class="dot"></span><span>You</span></div>
+ </section>
+ <aside>
+  <div class="card">
+   <div class="seg"><button id="wBtn" class="on" onclick="newGame('w')">&#9812; White</button>
+    <button id="bBtn" onclick="newGame('b')">&#9818; Black</button></div>
+   <div class="row"><button id="undoBtn" onclick="undo()">Undo</button>
+    <button onclick="flip()">Flip</button><button id="goBtn" onclick="engineMove()">Engine move</button></div>
+  </div>
+  <div class="card">
+   <label>Strength <span class="mono" id="plyVal">800</span><span class="mute">playouts</span></label>
+   <input id="playouts" type="range" min="50" max="3200" step="50" value="800">
+  </div>
+  <div class="card" id="statusCard">
+   <div id="status"><span id="statusText">Your move.</span></div>
+   <div class="wdl" title="engine win / draw / loss, white's view">
+    <i class="w" id="w" style="width:33%"></i><i class="d" id="d" style="width:34%"></i><i class="l" id="l" style="width:33%"></i></div>
+   <div class="stat"><span class="mute">eval</span><span class="mono" id="cp">-</span>
+    <span class="mute">nodes</span><span class="mono" id="nodes">-</span>
+    <span class="mute">pv</span><span class="mono" id="pv">-</span></div>
+  </div>
+  <div class="card moves"><div class="mute cap">Moves</div><div id="moves" class="mono"></div></div>
+ </aside>
+</main>
+<script type="module" src="{{ url_for('static', filename='play.js') }}"></script>
+</body></html>
