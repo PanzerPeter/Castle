@@ -293,11 +293,14 @@ def serve_watch(live: Path, host: str, port: int) -> ThreadingHTTPServer:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Browser UI to play against the engine.")
     ap.add_argument("--ckpt", required=True)
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default=None, help="torch device (default: cuda if available, else cpu)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-playouts", type=int, default=20000)
     args = ap.parse_args()
+    if args.device is None:
+        import torch
+        args.device = "cuda" if torch.cuda.is_available() else "cpu"
     service = EngineService(args.ckpt, args.device, args.max_playouts)
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     print(f"open http://{args.host}:{args.port}")

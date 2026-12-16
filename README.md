@@ -66,6 +66,17 @@ Works the same on Linux and Windows. Trained your own instead? Pass its `.pt` fi
 
    No NVIDIA GPU? Add `--device cpu`. It works but searches far fewer playouts per second.
 
+### Windows without build tools
+
+Each release ships a prebuilt Windows wheel, so this route needs neither Rust, Visual Studio nor Git. It installs the CPU build of PyTorch (about 110 MB instead of several GB). Install [uv](https://docs.astral.sh/uv/), then in PowerShell:
+
+```powershell
+curl.exe -L -o castle-v2.pt https://github.com/PanzerPeter/Castle/releases/latest/download/castle-v2.pt
+uvx --from https://github.com/PanzerPeter/Castle/releases/latest/download/castle-2.0.0-cp312-abi3-win_amd64.whl castle-web --ckpt castle-v2.pt
+```
+
+Then open http://127.0.0.1:8000. The device is picked automatically (CUDA if available, else CPU).
+
 Use forward slashes in paths on both systems, or quote Windows paths (`"C:\chess\latest.pt"`). To use a chess GUI (Cute Chess, Arena, BanksiaGUI) instead, point it at the UCI engine: `.venv/bin/castle-uci` on Linux, `.venv\Scripts\castle-uci.exe` on Windows, with the argument `--ckpt <absolute path to the .pt file>`. See [Playing](#playing) for options.
 
 ## Setup
