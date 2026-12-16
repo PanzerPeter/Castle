@@ -1,6 +1,6 @@
 """Browser UIs (Flask play page, stdlib live view, board and rules from CDN).
 
-    castle-web --ckpt checkpoints/sup/latest.pt    play the engine, http://127.0.0.1:8000
+    castle-web --ckpt checkpoints/v2/sup/latest.pt    play the engine, http://127.0.0.1:8000
     castle-selfplay loop ... --watch               live self-play boards, http://127.0.0.1:8001
 """
 
@@ -162,8 +162,8 @@ function render(d){
     : 'phase: ' + ph + '. boards return at the next self-play phase.'}</div>`;
   $('games').textContent = total ? `${done}/${total}` : '-'; $('rate').textContent = total ? rate.toFixed(1) + '/min' : '-';
   $('hist').innerHTML = (st.history || []).map(h =>
-    `<i class="${h.promoted ? 'p' : ''}" style="height:${Math.max(3, 26 * h.gate_score)}px" `
-    + `title="gen ${h.gen}: ${(100 * h.gate_score).toFixed(1)} %"></i>`).join('');
+    `<i class="${h.promoted ? 'p' : ''}" style="height:${Math.max(3, 26 * (h.gate_score ?? 1))}px" `
+    + `title="gen ${h.gen}: ${h.gate_score == null ? 'no gate' : (100 * h.gate_score).toFixed(1) + ' %'}"></i>`).join('');
 }
 async function poll(){
   if (!inflight && !document.hidden){
@@ -187,15 +187,15 @@ poll();
 class EngineService:
     def __init__(self, ckpt: str, device: str, max_playouts: int) -> None:
         from .model import load_checkpoint
-        from .search import Evaluator
+        from .search import CACHE_SIZE, Evaluator
 
         model, _ = load_checkpoint(ckpt, "cpu")
-        self.evaluator = Evaluator(model, device)
+        self.evaluator = Evaluator(model, device, cache_size=CACHE_SIZE)
         self.max_playouts = max_playouts
         self.lock = threading.Lock()
 
     def move(self, moves: list[str], playouts: int) -> dict[str, Any]:
-        from .search import MCTS, SearchConfig, run
+        from .search import MAX_PLAYOUTS, MIN_PLAYOUTS, MCTS, Budget, SearchConfig, run
         from .uci import q_to_cp
 
         board = chess.Board()
@@ -205,7 +205,8 @@ class EngineService:
             return {"error": "game over"}
         with self.lock:
             t = MCTS(board, SearchConfig(leaves_per_step=16), self.evaluator)
-            run([t], self.evaluator, max(1, min(playouts, self.max_playouts)))
+            base = max(1, min(playouts, self.max_playouts))
+            run([t], self.evaluator, Budget.adaptive_playouts(base, MIN_PLAYOUTS, min(MAX_PLAYOUTS, self.max_playouts)))
         best = t.best_move()
         wdl = t.root_wdl()
         if board.turn == chess.BLACK:
@@ -213,7 +214,7 @@ class EngineService:
         q_white = float(wdl[0] - wdl[2])
         return {"move": best.uci(), "san": board.san(best),
                 "wdl_white": [round(float(x), 3) for x in wdl],
-                "cp_white": q_to_cp(q_white), "nodes": t.root.n,
+                "cp_white": q_to_cp(q_white), "nodes": t.n,
                 "pv": board.variation_san(t.principal_variation(8))}
 
 

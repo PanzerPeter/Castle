@@ -15,3 +15,7 @@ rl/
 graphify-out/
 .DS_Store
 *.zst
+rust/target/
+src/castle/_core*.so
+details.md
+VSA.md

@@ -1,30 +1,30 @@
 """Batched PUCT Monte Carlo tree search.
 
-Many trees (games) are searched together: each step gathers up to
-`leaves_per_step` leaves per tree (virtual loss keeps them apart), encodes
-them on the CPU, and evaluates them all in one GPU forward pass.
+The tree, move generation and feature encoding live in the Rust core
+(`castle._core`, rust/src/). This module drives it: each step gathers up to
+`leaves_per_step` leaves from every tree into one batch, the network evaluates
+the batch on the GPU or TPU, and the results are applied back to the trees.
 
-Values are stored from the perspective of the side to move at each node:
-node.w / node.n is that node's own Q; edge arrays W[a] / N[a] are from the
-parent's perspective.
+How long each tree searches is set by a `Budget`: a fixed playout count, a
+fixed time, or an adaptive range (floor, base, cap) in which the search stops
+early once the result is settled and extends while it is not.
 """
 
 from __future__ import annotations
 
-import math
 import os
-from dataclasses import dataclass
-from typing import Callable, Sequence
+import time
+from collections import OrderedDict
+from dataclasses import asdict, dataclass
+from typing import Any, Callable, Sequence
 
 import chess
 import numpy as np
 import torch
 
-from .encode import Encoded, encode
-from .model import ChessNet
-
-# ponytail: pure-Python tree, a few thousand nodes/s per process; move the tree
-# to Rust (PyO3) when self-play throughput becomes the bottleneck.
+from . import _core
+from .encode import MAX_LEGAL
+from .model import ChessNet, get_device
 
 
 @dataclass
@@ -45,49 +45,236 @@ class SearchConfig:
     plan_eps: float = 0.25
 
 
-class Node:
-    __slots__ = ("moves", "idx", "P", "N", "W", "D", "children", "n", "w", "d", "ml",
-                 "terminal", "pending")
-
-    def __init__(self) -> None:
-        self.moves: list[chess.Move] = []
-        self.idx: np.ndarray | None = None
-        self.P: np.ndarray | None = None  # None until expanded
-        self.N = self.W = self.D = np.zeros(0)
-        self.children: list[Node | None] = []
-        self.n = 0
-        self.w = 0.0
-        self.d = 0.0
-        self.ml = 0.0
-        self.terminal: float | None = None  # value for the side to move if game over
-        self.pending = False
+# Options the Rust tree reads; root noise and plan mixing are applied from Python.
+_TREE_KEYS = ("cpuct_init", "cpuct_base", "cpuct_factor", "fpu_reduction", "policy_temp", "virtual_loss",
+              "leaves_per_step", "mlh_slope", "mlh_cap", "mlh_threshold")
 
 
-@dataclass
-class Pending:
-    path: list[tuple[Node, int]]
-    node: Node
-    enc: Encoded
+def _tree_config(cfg: SearchConfig) -> dict[str, float | int]:
+    d = asdict(cfg)
+    return {k: d[k] for k in _TREE_KEYS}
 
 
-EvalResult = tuple[np.ndarray, np.ndarray, float]  # legal logits, wdl, moves-left (plies)
+# ------------------------------------------------------------------ budget
+
+# Leela Chess Zero (src/search/classic/stoppers): smart pruning factor 1.33 is its
+# UCI default; KLD gain is checked every 100 nodes, and 5e-5 is the threshold its
+# test80 self-play run used (Leela tunes it per net to reach a target average).
+SMART_PRUNING = 1.33
+KLD_INTERVAL = 100
+KLD_MIN_GAIN = 5e-5
+# Adaptive playout range: never stop a move before the floor, never pass the cap.
+MIN_PLAYOUTS = 150
+MAX_PLAYOUTS = 3000
+# Starting values for the extension rule, to be confirmed by arena matches:
+EXTEND_STEP = 0.5  # each extension adds half the base budget
+BEST_CHANGE_WINDOW = 1 / 3  # best move changed within the last third of the playouts so far
+Q_DROP = 0.1  # root value fell by this much since the previous search (5 % of expected score)
+MIN_Q_VISITS = 0.1  # a move's Q counts against the best move from this share of its visits
+UNBOUNDED = 10**9
+# Positions whose network outputs interactive play keeps between moves (LRU), about 100 MB.
+CACHE_SIZE = 200_000
+
+
+@dataclass(frozen=True)
+class Budget:
+    """Search effort for one move; playouts count new visits at the root.
+
+    `playouts` and `seconds` are soft limits. With `min_playouts` below and
+    `max_playouts` / `max_seconds` above them the search adapts: from the floor
+    on it may stop early (smart pruning, KLD gain), and at the soft limit it
+    extends while the result is unstable (AlphaGo's rule: most-visited and
+    highest-value moves disagree; Stockfish-style: the best move just changed
+    or the evaluation fell).
+    """
+
+    playouts: int
+    min_playouts: int | None = None
+    max_playouts: int | None = None
+    seconds: float | None = None
+    max_seconds: float | None = None
+    smart_pruning: float = 0.0
+    kld_min_gain: float = 0.0
+    adaptive: bool = False
+
+    @classmethod
+    def fixed(cls, playouts: int) -> Budget:
+        return cls(playouts)
+
+    @classmethod
+    def timed(cls, seconds: float) -> Budget:
+        """Exactly `seconds` (UCI movetime), no early stop or extension."""
+        return cls(UNBOUNDED, 0, UNBOUNDED, seconds, seconds)
+
+    @classmethod
+    def adaptive_playouts(cls, playouts: int, min_playouts: int = MIN_PLAYOUTS,
+                          max_playouts: int = MAX_PLAYOUTS) -> Budget:
+        return cls(playouts, min(min_playouts, playouts), max(max_playouts, playouts),
+                   smart_pruning=SMART_PRUNING, kld_min_gain=KLD_MIN_GAIN, adaptive=True)
+
+    @classmethod
+    def adaptive_time(cls, seconds: float, max_seconds: float, min_playouts: int = MIN_PLAYOUTS) -> Budget:
+        """Clock play: `seconds` is the planned share, `max_seconds` the hard limit."""
+        return cls(UNBOUNDED, min_playouts, UNBOUNDED, seconds, max(seconds, max_seconds),
+                   smart_pruning=SMART_PRUNING, kld_min_gain=KLD_MIN_GAIN, adaptive=True)
+
+    @classmethod
+    def pruned(cls, playouts: int) -> Budget:
+        """Fixed budget that stops once no other move can overtake the best one.
+
+        With factor 1 the chosen move (most visits) is the one the full budget
+        would choose, so this only saves time; it never changes a greedy move.
+        """
+        return cls(playouts, 1, playouts, smart_pruning=1.0)
+
+
+def _lead(N: np.ndarray) -> float:
+    top = np.partition(N, -2)[-2:]
+    return float(top[1] - top[0])
+
+
+class _Control:
+    """Stop / extend decisions for one tree during one `run`."""
+
+    def __init__(self, tree: MCTS, b: Budget, now: float) -> None:
+        self.t, self.b = tree, b
+        self.start_n, self.t0 = tree.n, now
+        self.floor = b.playouts if b.min_playouts is None else b.min_playouts
+        self.cap = b.playouts if b.max_playouts is None else b.max_playouts
+        self.limit = b.playouts
+        self.time_limit = b.seconds
+        self.best, self.best_since = -1, 0
+        self.kld_prev: np.ndarray | None = None
+        self.kld_prev_n = 0.0
+        self.finished = False
+
+    def new(self) -> int:
+        return self.t.n - self.start_n
+
+    def done(self, now: float) -> bool:
+        if not self.finished:
+            self.finished = self._done(now)
+        return self.finished
+
+    def _done(self, now: float) -> bool:
+        t, b = self.t, self.b
+        new, elapsed = self.new(), now - self.t0
+        if t.terminal is not None or new >= self.cap:
+            return True
+        if b.max_seconds is not None and elapsed >= b.max_seconds:
+            return True
+        if not t.expanded:
+            return False
+        N, W = t.tree.edges()
+        if len(N) == 1:
+            return True  # forced move
+        self._track_best(N, W, new)
+        if new < self.floor:
+            return False
+        remaining = self._remaining(new, elapsed)
+        stable = not (b.adaptive and self._unstable(N, W, new))
+        if stable and b.smart_pruning > 0 and _lead(N) > remaining / b.smart_pruning:
+            return True
+        if stable and b.kld_min_gain > 0 and self._kld_converged(N):
+            return True
+        if remaining > 0:
+            return False
+        return not (b.adaptive and not stable and self._extend())
+
+    def _remaining(self, new: int, elapsed: float) -> float:
+        """Playouts left before the soft limit; in time mode estimated from this search's speed."""
+        rem = float(self.limit - new)
+        if self.time_limit is not None:
+            if elapsed >= self.time_limit:
+                return 0.0
+            if new > 0:  # no speed estimate before the first new playout (e.g. a reused, expanded root)
+                rem = min(rem, (self.time_limit - elapsed) * new / max(elapsed, 1e-6))
+        return rem
+
+    def _track_best(self, N: np.ndarray, W: np.ndarray, new: int) -> None:
+        best = _most_visited(N, W)
+        if best != self.best:
+            self.best, self.best_since = best, new
+
+    def _unstable(self, N: np.ndarray, W: np.ndarray, new: int) -> bool:
+        best = self.best
+        q = np.where(N > 0, W / np.maximum(N, 1), -np.inf)
+        contenders = N >= MIN_Q_VISITS * N[best]
+        if q[contenders].max() > q[best]:
+            return True
+        if new - self.best_since < BEST_CHANGE_WINDOW * new:
+            return True
+        prev = self.t.previous_q()
+        return prev is not None and self.t.root_q() < prev - Q_DROP
+
+    def _kld_converged(self, N: np.ndarray) -> bool:
+        """Leela's KldGainStopper: KL(previous || current visit distribution) per new node."""
+        total = float(N.sum())
+        if total < self.kld_prev_n + KLD_INTERVAL:
+            return False
+        converged = False
+        if self.kld_prev is not None:
+            seen = self.kld_prev > 0
+            o = self.kld_prev[seen] / self.kld_prev_n
+            n = N[seen] / total
+            gain = float((o * np.log(o / n)).sum())
+            converged = gain / (total - self.kld_prev_n) < self.b.kld_min_gain
+        self.kld_prev, self.kld_prev_n = N.copy(), total
+        return converged
+
+    def _extend(self) -> bool:
+        b = self.b
+        if self.time_limit is not None:
+            assert b.seconds is not None and b.max_seconds is not None
+            if self.time_limit >= b.max_seconds:
+                return False
+            self.time_limit = min(b.max_seconds, self.time_limit + EXTEND_STEP * b.seconds)
+            return True
+        if self.limit >= self.cap:
+            return False
+        self.limit = min(self.cap, self.limit + max(1, int(EXTEND_STEP * b.playouts)))
+        return True
+
+
+# --------------------------------------------------------------- evaluator
+
+Batch = tuple[np.ndarray, np.ndarray, np.ndarray]  # legal logits (B, L), wdl (B, 3), moves-left plies (B,)
+EvalFn = Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray], Batch]
+Pending = Callable[[], Batch]  # waits for a submitted batch
+
+
+def _pad(a: np.ndarray, rows: int, width: int | None = None, fill: int = 0) -> np.ndarray:
+    out = np.full((rows, width or a.shape[1], *a.shape[2:]), fill, a.dtype)
+    out[: len(a), : a.shape[1]] = a
+    return out
+
+
+def _unpack(packed: np.ndarray, L: int) -> Batch:
+    W = packed.shape[1] - 4  # legal width on the device, L or MAX_LEGAL when padded
+    return packed[:, :L], packed[:, W:W + 3], np.ascontiguousarray(packed[:, W + 3])
 
 
 class Evaluator:
-    """Batched network evaluation for search."""
+    """Batched network evaluation for search, with an optional position cache.
+
+    Legal-move logits are picked out on the device, so only (B, L) values cross
+    to the CPU instead of the full (B, 4168) policy. `submit` queues a batch and
+    returns a function that waits for it, so the CPU can gather the next batch
+    while the device works (see `run(pipeline=True)`).
+    """
 
     BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512)
 
     def __init__(self, model: ChessNet, device: str | torch.device = "cuda", bf16: bool = True,
-                 compile: bool | None = None) -> None:
-        """Moves `model` to `device` and, on CUDA with bf16, converts it in place.
+                 compile: bool | None = None, cache_size: int = 0) -> None:
+        """Moves `model` to `device` and, on CUDA or TPU with bf16, converts it in place.
 
-        compile: torch.compile with CUDA graphs; batches are padded to BUCKETS so
-        only a few static shapes get captured. Defaults to $CASTLE_COMPILE=1.
+        compile: torch.compile with CUDA graphs. Defaults to $CASTLE_COMPILE=1.
         The first call per bucket is slow (compilation).
+        cache_size: positions whose outputs are kept (LRU), 0 for none.
         """
-        self.device = torch.device(device)
-        self.dtype = torch.bfloat16 if bf16 and self.device.type == "cuda" else torch.float32
+        self.device = get_device(str(device))
+        self.dtype = torch.bfloat16 if bf16 and self.device.type in ("cuda", "tpu") else torch.float32
         self.model = model.to(self.device, self.dtype).eval()
         self.has_plan = model.plan is not None
         if compile is None:
@@ -95,247 +282,227 @@ class Evaluator:
         self.compiled = bool(compile) and self.device.type == "cuda"
         self._infer = (torch.compile(self.model.infer, mode="reduce-overhead", dynamic=False)
                        if self.compiled else self.model.infer)
+        # Few fixed shapes: CUDA graphs capture one graph per shape, and the TPU
+        # compiles one program per shape. Batches are padded to BUCKETS and the
+        # legal width to MAX_LEGAL; padding rows are dropped on the host.
+        self.static = self.compiled or self.device.type == "tpu"
+        self.cache_size = cache_size
+        self.cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, float]] = OrderedDict()
+
+    def _upload(self, a: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(a).to(self.device, non_blocking=True)
 
     @torch.inference_mode()
-    def _forward(self, encs: Sequence[Encoded]) -> dict[str, torch.Tensor]:
-        sq_np = np.stack([e.sq for e in encs])
-        glob_np = np.stack([e.glob for e in encs])
-        n = len(encs)
-        if not self.compiled:
-            sq = torch.from_numpy(sq_np).to(self.device, non_blocking=True)
-            glob = torch.from_numpy(glob_np).to(self.device, non_blocking=True)
-            return self.model.infer(sq, glob)
-        parts: list[dict[str, torch.Tensor]] = []
+    def _launch(self, sq: np.ndarray, glob: np.ndarray, legal: np.ndarray) -> torch.Tensor:
+        """Queue the network; rows [legal logits | wdl | ml] stay on the device until read."""
+        out = self._infer(self._upload(sq), self._upload(glob))
+        idx = self._upload(legal).long().clamp(min=0)  # -1 padding reads column 0
+        return torch.cat([out["policy"].float().gather(1, idx), out["wdl"].float().softmax(-1),
+                          (out["ml"].float() * 100).clamp(min=0)[:, None]], 1)
+
+    def _submit(self, sq: np.ndarray, glob: np.ndarray, legal: np.ndarray) -> Pending:
+        n, L = legal.shape
+        if not self.static:
+            packed = self._launch(sq, glob, legal)
+            return lambda: _unpack(packed.cpu().numpy(), L)
+        parts = []
         top = self.BUCKETS[-1]
-        for start in range(0, n, top):
-            m = min(top, n - start)
+        for s in range(0, n, top):
+            m = min(top, n - s)
             size = next(b for b in self.BUCKETS if b >= m)
-            sq_pad = np.zeros((size, *sq_np.shape[1:]), np.uint8)
-            glob_pad = np.zeros((size, *glob_np.shape[1:]), np.uint8)
-            sq_pad[:m], glob_pad[:m] = sq_np[start:start + m], glob_np[start:start + m]
-            out = self._infer(torch.from_numpy(sq_pad).to(self.device), torch.from_numpy(glob_pad).to(self.device))
-            parts.append({k: v[:m].clone() for k, v in out.items()})
-        return {k: torch.cat([p[k] for p in parts]) for k in parts[0]}
+            parts.append((m, self._launch(_pad(sq[s:s + m], size), _pad(glob[s:s + m], size),
+                                          _pad(legal[s:s + m], size, MAX_LEGAL, -1))))
+        return lambda: _unpack(np.concatenate([p.cpu().numpy()[:m] for m, p in parts]), L)
 
-    def __call__(self, encs: Sequence[Encoded]) -> list[EvalResult]:
-        out = self._forward(encs)
-        packed = torch.cat([out["policy"].float(), out["wdl"].float().softmax(-1),
-                            (out["ml"].float() * 100).clamp(min=0)[:, None]], 1).cpu().numpy()
-        P = out["policy"].shape[1]
-        return [(packed[i, e.idx], packed[i, P:P + 3], float(packed[i, P + 3]))
-                for i, e in enumerate(encs)]
+    def submit(self, sq: np.ndarray, glob: np.ndarray, legal: np.ndarray, keys: np.ndarray) -> Pending:
+        if not self.cache_size:
+            return self._submit(sq, glob, legal)
+        B, L = legal.shape
+        logits = np.zeros((B, L), np.float32)
+        wdl = np.zeros((B, 3), np.float32)
+        ml = np.zeros(B, np.float32)
+        miss = []
+        for i, k in enumerate(keys.tolist()):
+            hit = self.cache.get(k)
+            if hit is None:
+                miss.append(i)
+                continue
+            self.cache.move_to_end(k)
+            logits[i, :len(hit[0])], wdl[i], ml[i] = hit
+        if not miss:
+            return lambda: (logits, wdl, ml)
+        rows = np.array(miss)
+        pending = self._submit(sq[rows], glob[rows], legal[rows])
+
+        def collect() -> Batch:
+            lg, w, m = pending()
+            n_legal = (legal[rows] >= 0).sum(1)
+            for j, i in enumerate(miss):
+                logits[i], wdl[i], ml[i] = lg[j], w[j], m[j]
+                self.cache[int(keys[i])] = (lg[j, :n_legal[j]].copy(), w[j].copy(), float(m[j]))
+            while len(self.cache) > self.cache_size:
+                self.cache.popitem(last=False)
+            return logits, wdl, ml
+
+        return collect
+
+    def __call__(self, sq: np.ndarray, glob: np.ndarray, legal: np.ndarray, keys: np.ndarray) -> Batch:
+        return self.submit(sq, glob, legal, keys)()
 
     @torch.inference_mode()
-    def plan_moves(self, enc: Encoded, k: int) -> list[int]:
-        """Index (into enc.moves) of the best move under each of the top-k plan codes."""
+    def plan_moves(self, sq: np.ndarray, glob: np.ndarray, idx: np.ndarray, k: int) -> list[int]:
+        """Index (into the legal moves) of the best move under each of the top-k plan codes."""
         assert self.model.plan is not None
-        out = self._forward([enc])
+        out = self._infer(self._upload(sq[None]), self._upload(glob[None]))
         codes = out["plan_prior"][0].float().topk(k).indices
         s = out["squares"].expand(len(codes), -1, -1)
         logits = self.model.plan.code_policy(s, codes).float()
-        legal = torch.as_tensor(enc.idx, device=logits.device)
+        legal = torch.as_tensor(idx, device=logits.device)
         return logits[:, legal].argmax(-1).tolist()
 
 
-def _softmax(x: np.ndarray, temp: float) -> np.ndarray:
-    z = (x - x.max()) / temp
-    e = np.exp(z)
-    out: np.ndarray = e / e.sum()
-    return out
+# --------------------------------------------------------------------- tree
+
+
+def _most_visited(N: np.ndarray, W: np.ndarray) -> int:
+    q = np.where(N > 0, W / np.maximum(N, 1), -2.0)
+    return int(np.lexsort((q, N))[-1])  # most visits, ties by Q
 
 
 class MCTS:
+    """A Rust search tree plus the python-chess board at its root."""
+
     def __init__(self, board: chess.Board, cfg: SearchConfig, evaluator: Evaluator | None = None) -> None:
         self.board = board.copy()
-        self.cfg = cfg
         self.evaluator = evaluator
-        self.root = Node()
-        self._root_prepared = False
+        self._cfg = cfg
+        self.tree = _core.Tree(board.root().fen(), [m.uci() for m in board.move_stack], **_tree_config(cfg))
+        self._last: tuple[chess.Color, float] | None = None  # (side to move, root Q) after the last search
 
-    # ------------------------------------------------------------ selection
+    @property
+    def cfg(self) -> SearchConfig:
+        return self._cfg
 
-    def _select(self, node: Node) -> int:
-        cfg = self.cfg
-        assert node.P is not None
-        N = node.N
-        n_tot = N.sum()
-        c = cfg.cpuct_init + cfg.cpuct_factor * math.log((n_tot + cfg.cpuct_base) / cfg.cpuct_base)
-        visited = N > 0
-        q_parent = node.w / node.n if node.n else 0.0
-        fpu = q_parent - cfg.fpu_reduction * math.sqrt(float(node.P[visited].sum()))
-        Q = np.where(visited, node.W / np.maximum(N, 1), fpu)
-        score = Q + c * node.P * math.sqrt(max(n_tot, 1.0)) / (1 + N)
-        if cfg.mlh_slope and abs(q_parent) > cfg.mlh_threshold:
-            m = np.array([ch.ml if ch is not None and ch.P is not None else node.ml - 1
-                          for ch in node.children])
-            effect = np.clip(cfg.mlh_slope * (m - node.ml), -cfg.mlh_cap, cfg.mlh_cap)
-            scale = (abs(q_parent) - cfg.mlh_threshold) / (1 - cfg.mlh_threshold)
-            score = score - math.copysign(1.0, q_parent) * effect * scale
-        return int(np.argmax(score))
+    @cfg.setter
+    def cfg(self, cfg: SearchConfig) -> None:
+        self._cfg = cfg
+        self.tree.set_config(**_tree_config(cfg))
 
-    def _rule_terminal(self, board: chess.Board) -> float | None:
-        """Draw by rule inside the tree (twofold repetition counts as a draw)."""
-        if board.is_insufficient_material() or board.halfmove_clock >= 100 or board.is_repetition(2):
-            return 0.0
-        return None
+    @property
+    def n(self) -> int:
+        return self.tree.n
 
-    def gather(self, max_leaves: int) -> list[Pending]:
-        out: list[Pending] = []
-        vl = self.cfg.virtual_loss
-        board = self.board
-        for _ in range(max_leaves):
-            node, path = self.root, []
-            while node.terminal is None and node.P is not None:
-                a = self._select(node)
-                path.append((node, a))
-                node.N[a] += vl
-                node.W[a] -= vl
-                board.push(node.moves[a])
-                child = node.children[a]
-                if child is None:
-                    child = node.children[a] = Node()
-                node = child
-            try:
-                if node.pending:  # collision with a leaf already waiting for the net
-                    self._undo_vl(path)
-                    break
-                if node.terminal is None and node.P is None:
-                    term = self._rule_terminal(board) if path else None
-                    if term is None:
-                        enc = encode(board)
-                        if not enc.moves:
-                            term = -1.0 if board.is_check() else 0.0
-                        else:
-                            node.pending = True
-                            out.append(Pending(path, node, enc))
-                            continue
-                    node.terminal = term
-                assert node.terminal is not None
-                self._backup(path, node, node.terminal, 1.0 if node.terminal == 0 else 0.0)
-            finally:
-                for _ in path:
-                    board.pop()
-        return out
+    @property
+    def terminal(self) -> float | None:
+        return self.tree.terminal
 
-    # ------------------------------------------------------------ expansion
+    @property
+    def expanded(self) -> bool:
+        return self.tree.expanded
 
-    def apply(self, p: Pending, result: EvalResult) -> None:
-        logits, wdl, ml = result
-        node = p.node
-        k = len(p.enc.moves)
-        node.moves, node.idx = p.enc.moves, p.enc.idx
-        node.P = _softmax(logits.astype(np.float64), self.cfg.policy_temp)
-        node.N, node.W, node.D = np.zeros(k), np.zeros(k), np.zeros(k)
-        node.children = [None] * k
-        node.ml = ml
-        node.pending = False
-        if node is self.root:
-            self._prepare_root(p.enc)
-        self._backup(p.path, node, float(wdl[0] - wdl[2]), float(wdl[1]))
-
-    def _prepare_root(self, enc: Encoded | None = None) -> None:
-        """Root-only prior modifications: Dirichlet noise and plan diversity."""
-        root, cfg = self.root, self.cfg
-        if self._root_prepared or root.P is None:
-            return
-        self._root_prepared = True
-        k = len(root.moves)
-        if cfg.plan_k and self.evaluator is not None and self.evaluator.has_plan and k > 1:
-            enc = enc or encode(self.board)
-            mix = np.zeros(k)
-            for i in self.evaluator.plan_moves(enc, min(cfg.plan_k, k)):
-                mix[i] += 1
-            root.P = (1 - cfg.plan_eps) * root.P + cfg.plan_eps * mix / mix.sum()
-        if cfg.dirichlet_eps > 0 and k > 1:
-            noise = np.random.dirichlet([cfg.dirichlet_alpha] * k)
-            root.P = (1 - cfg.dirichlet_eps) * root.P + cfg.dirichlet_eps * noise
-
-    def _undo_vl(self, path: list[tuple[Node, int]]) -> None:
-        vl = self.cfg.virtual_loss
-        for n, a in path:
-            n.N[a] -= vl
-            n.W[a] += vl
-
-    def _backup(self, path: list[tuple[Node, int]], leaf: Node, v: float, d: float) -> None:
-        vl = self.cfg.virtual_loss
-        leaf.n += 1
-        leaf.w += v
-        leaf.d += d
-        for n, a in reversed(path):
-            v = -v
-            n.N[a] += 1 - vl
-            n.W[a] += v + vl
-            n.D[a] += d
-            n.n += 1
-            n.w += v
-            n.d += d
-
-    # ------------------------------------------------------------ results
+    def moves(self) -> list[chess.Move]:
+        return [chess.Move.from_uci(u) for u in self.tree.moves()]
 
     def visits(self) -> np.ndarray:
-        return self.root.N.copy()
+        return self.tree.edges()[0]
 
-    @staticmethod
-    def _most_visited(node: Node) -> int:
-        q = np.where(node.N > 0, node.W / np.maximum(node.N, 1), -2.0)
-        return int(np.lexsort((q, node.N))[-1])  # most visits, ties by Q
+    def prepare_root(self) -> None:
+        """Root-only prior changes, once per root: plan diversity and Dirichlet noise."""
+        t, cfg = self.tree, self._cfg
+        if t.root_prepared or not t.expanded:
+            return
+        t.root_prepared = True
+        k = len(t.moves())
+        if cfg.plan_k and self.evaluator is not None and self.evaluator.has_plan and k > 1:
+            sq, glob, idx = t.root_features()
+            mix = np.zeros(k)
+            for i in self.evaluator.plan_moves(sq, glob, idx, min(cfg.plan_k, k)):
+                mix[i] += 1
+            t.mix_root_prior(mix / mix.sum(), cfg.plan_eps)
+        if cfg.dirichlet_eps > 0 and k > 1:
+            t.mix_root_prior(np.random.dirichlet([cfg.dirichlet_alpha] * k), cfg.dirichlet_eps)
 
     def best_index(self, temperature: float = 0.0) -> int:
-        N = self.root.N
+        N, W = self.tree.edges()
         if temperature <= 0:
-            return self._most_visited(self.root)
+            return _most_visited(N, W)
         p = N ** (1 / temperature)
         return int(np.random.choice(len(N), p=p / p.sum()))
 
     def best_move(self, temperature: float = 0.0) -> chess.Move:
-        return self.root.moves[self.best_index(temperature)]
+        return chess.Move.from_uci(self.tree.moves()[self.best_index(temperature)])
 
     def root_wdl(self) -> np.ndarray:
-        r = self.root
-        if r.n == 0:
-            return np.array([0.0, 1.0, 0.0])
-        q, d = r.w / r.n, r.d / r.n
-        return np.clip(np.array([(1 + q - d) / 2, d, (1 - q - d) / 2]), 0, 1)
+        return self.tree.root_wdl()
+
+    def root_q(self) -> float:
+        wdl = self.tree.root_wdl()
+        return float(wdl[0] - wdl[2])
+
+    def previous_q(self) -> float | None:
+        """Root value after the previous search, from the current side to move."""
+        if self._last is None:
+            return None
+        turn, q = self._last
+        return q if turn == self.board.turn else -q
+
+    def finish_search(self) -> None:
+        self._last = (self.board.turn, self.root_q())
 
     def principal_variation(self, max_len: int = 20) -> list[chess.Move]:
-        pv: list[chess.Move] = []
-        node = self.root
-        while node.P is not None and node.N.sum() > 0 and len(pv) < max_len:
-            a = self._most_visited(node)
-            pv.append(node.moves[a])
-            child = node.children[a]
-            if child is None:
-                break
-            node = child
-        return pv
+        return [chess.Move.from_uci(u) for u in self.tree.principal_variation(max_len)]
 
     def advance(self, move: chess.Move) -> None:
         """Play `move`, keeping its subtree if it was searched."""
-        child = None
-        if self.root.P is not None and move in self.root.moves:
-            child = self.root.children[self.root.moves.index(move)]
-        self.root = child if child is not None and child.P is not None else Node()
+        self.tree.advance(move.uci())
         self.board.push(move)
-        self._root_prepared = False
 
 
-def run(trees: Sequence[MCTS], evaluator: Callable[[Sequence[Encoded]], list[EvalResult]],
-        playouts: int | Sequence[int], stop: Callable[[], bool] | None = None) -> None:
-    """Search all trees until each has `playouts` new visits (per tree if a sequence), or `stop()`."""
+def _submit(evaluator: EvalFn, sq: np.ndarray, glob: np.ndarray, legal: np.ndarray, keys: np.ndarray) -> Pending:
+    if isinstance(evaluator, Evaluator):
+        return evaluator.submit(sq, glob, legal, keys)
+    out = evaluator(sq, glob, legal, keys)
+    return lambda: out
+
+
+def run(trees: Sequence[MCTS], evaluator: EvalFn, budgets: Budget | Sequence[Budget],
+        stop: Callable[[], bool] | None = None, pipeline: bool = False) -> list[int]:
+    """Search all trees until each budget is spent, or `stop()`. Returns new root visits per tree.
+
+    pipeline: search the trees in two alternating halves, so one half's batch is on
+    the device while the CPU expands the other half and gathers its next leaves.
+    For one-process devices (a TPU) where nothing else overlaps the two.
+    """
+    per_tree = [budgets] * len(trees) if isinstance(budgets, Budget) else list(budgets)
+    now = time.monotonic()
+    controls = [_Control(t, b, now) for t, b in zip(trees, per_tree)]
     for t in trees:
-        if t.root.P is not None:
-            t._prepare_root()
-    per_tree = [playouts] * len(trees) if isinstance(playouts, int) else list(playouts)
-    targets = [t.root.n + p for t, p in zip(trees, per_tree)]
+        t.prepare_root()
+    groups = [controls[0::2], controls[1::2]] if pipeline and len(controls) > 1 else [controls]
+    inflight: list[tuple[list[Any], Pending] | None] = [None] * len(groups)
+    stopped = False
     while True:
-        active = [t for t, n in zip(trees, targets) if t.root.n < n and t.root.terminal is None]
-        if not active:
-            return
-        batch: list[tuple[MCTS, Pending]] = []
-        for t in active:
-            batch.extend((t, p) for p in t.gather(t.cfg.leaves_per_step))
-        if batch:
-            for (t, p), r in zip(batch, evaluator([p.enc for _, p in batch])):
-                t.apply(p, r)
+        busy = False
+        for i, group in enumerate(groups):
+            job = inflight[i]
+            if job is not None:
+                inflight[i] = None
+                _core.apply(job[0], *job[1]())
+                for c in group:
+                    c.t.prepare_root()
+            now = time.monotonic()
+            active = [] if stopped else [c for c in group if not c.done(now)]
+            if not active:
+                continue
+            busy = True
+            handles = [c.t.tree for c in active]
+            sq, glob, legal, keys = _core.gather(handles)
+            if len(sq):
+                inflight[i] = (handles, _submit(evaluator, sq, glob, legal, keys))
+        if not busy:
+            break  # nothing was submitted this round, so nothing is in flight
         if stop is not None and stop():
-            return
+            stopped = True  # one more round applies the batches in flight
+    for t in trees:
+        t.finish_search()
+    return [c.new() for c in controls]

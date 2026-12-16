@@ -8,8 +8,10 @@ activation checkpointing.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
+import os
 import random
 import time
 from dataclasses import dataclass, fields
@@ -26,7 +28,8 @@ from tqdm import tqdm
 from .data import LabelConfig, SelfPlayStream, SupervisedStream, list_shards
 from . import log
 from .encode import POLICY_SIZE
-from .model import ChessNet, ModelConfig, count_params, load_checkpoint, param_groups, save_checkpoint
+from .model import (CKPT_DIR, ChessNet, ModelConfig, count_params, get_device, load_checkpoint, param_groups,
+                    save_checkpoint)
 
 
 @dataclass
@@ -45,8 +48,8 @@ class LossWeights:
 
 def legal_mask(legal: Tensor) -> Tensor:
     """(B, MAX_LEGAL) indices padded with -1 -> (B, POLICY_SIZE) bool."""
-    idx = legal.long().clone()
-    idx[idx < 0] = POLICY_SIZE  # padding goes to a dummy column
+    # masked_fill, not idx[idx < 0] = ...: boolean indexing syncs the host (nonzero)
+    idx = legal.long().masked_fill(legal < 0, POLICY_SIZE)  # padding goes to a dummy column
     mask = torch.zeros(legal.shape[0], POLICY_SIZE + 1, dtype=torch.bool, device=legal.device)
     mask.scatter_(1, idx, True)
     return mask[:, :POLICY_SIZE]
@@ -123,15 +126,22 @@ def _to(b: dict[str, Tensor], device: torch.device) -> dict[str, Tensor]:
     return {k: v.to(device, non_blocking=True) for k, v in b.items()}
 
 
-def _loader(ds: Any, workers: int) -> DataLoader[Any]:
-    return DataLoader(ds, batch_size=None, num_workers=workers, pin_memory=True,
+def _loader(ds: Any, workers: int, pin: bool) -> DataLoader[Any]:
+    return DataLoader(ds, batch_size=None, num_workers=workers, pin_memory=pin,
                       persistent_workers=workers > 0, prefetch_factor=4 if workers > 0 else None)
+
+
+def _autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
+    """bf16 autocast where the backend supports it (CUDA, TPU, CPU), else fp32."""
+    if torch.amp.autocast_mode.is_autocast_available(device.type):
+        return torch.autocast(device.type, torch.bfloat16)
+    return contextlib.nullcontext()
 
 
 def build_model(args: argparse.Namespace) -> ChessNet:
     cfg = ModelConfig(
         d=args.d, layers=args.layers, heads=args.heads, ffn=args.ffn, ffn_mult=args.ffn_mult,
-        residual=args.residual, attnres_block=args.attnres_block, geo_gate=not args.no_geo_gate,
+        residual=args.residual, attnres_block=args.attnres_block, smolgen=not args.no_smolgen,
         plan_codes=args.plan_codes, plan_dim=args.plan_dim, plan_plies=args.plan_plies,
     )
     return ChessNet(cfg)
@@ -144,7 +154,7 @@ def evaluate(model: ChessNet, loader: DataLoader[Any], device: torch.device, w: 
     n = 0
     for b in loader:
         b = _to(b, device)
-        with torch.autocast(device.type, torch.bfloat16):
+        with _autocast(device):
             out = model(b["sq"], b["glob"], b["pv"] if model.plan is not None else None)
         _, logs = compute_losses(out, b, w)
         bs = len(b["sq"])
@@ -156,9 +166,14 @@ def evaluate(model: ChessNet, loader: DataLoader[Any], device: torch.device, w: 
 
 
 def train(args: argparse.Namespace) -> Path:
+    # Read at the first CUDA allocation. Without it the caching allocator fragments
+    # (~0.9 GB reserved but unusable) and the first backward can OOM near 12 GB.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if args.accum < 1 or args.batch % args.accum:
+        raise SystemExit(f"--batch {args.batch} must split into --accum {args.accum} equal micro-batches")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    device = torch.device(args.device)
+    device = get_device(args.device)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     weights = LossWeights(**{f.name: getattr(args, f"w_{f.name}") for f in fields(LossWeights)})
@@ -210,17 +225,19 @@ def train(args: argparse.Namespace) -> Path:
     sp_iter: Iterator[dict[str, Tensor]] | None = None
     val_loader = None
     lc = LabelConfig(args.wdl_a, args.wdl_b, args.policy_temp)
+    pin = device.type == "cuda"
     if args.data:
         shards = list_shards(args.data)
         train_shards, val_shards = (shards[:-1], shards[-1:]) if len(shards) > 1 else (shards, shards)
         if len(shards) == 1:
             print("warning: only one shard, validation overlaps training data")
-        sup_iter = iter(_loader(SupervisedStream(train_shards, args.batch, lc), args.workers))
+        sup_iter = iter(_loader(SupervisedStream(train_shards, args.batch, lc), args.workers, pin))
         val_loader = _loader(
             SupervisedStream(val_shards, args.batch, lc, sequential=True, limit=args.val_positions),
-            min(args.workers, 4))
+            min(args.workers, 4), pin)
     if args.buffer:
-        sp_iter = iter(_loader(SelfPlayStream(Path(args.buffer), args.batch, args.window), args.workers))
+        sp_iter = iter(_loader(SelfPlayStream(Path(args.buffer), args.batch, args.window, args.q_ratio),
+                               args.workers, pin))
     if sup_iter is None and sp_iter is None:
         raise SystemExit("need --data and/or --buffer")
 
@@ -231,7 +248,7 @@ def train(args: argparse.Namespace) -> Path:
         ("data", f"{args.data or '-'} | buffer {args.buffer or '-'}"),
         ("schedule", f"{args.steps:,} steps from {step:,}, batch {args.batch}, lr {args.lr:g}, "
                      f"warmup {args.warmup}, decay {args.decay_frac:g}"),
-        ("options", f"compile={args.compile}, grad_ckpt={args.grad_ckpt}, workers={args.workers}"),
+        ("options", f"compile={args.compile}, accum={args.accum}, grad_ckpt={args.grad_ckpt}, workers={args.workers}"),
         ("output", out_dir),
     ])
     metrics_path = out_dir / "metrics.jsonl"
@@ -302,10 +319,16 @@ def _loop(args: argparse.Namespace, model: ChessNet, fwd: Any, loss_fn: Any, opt
         it = sp_iter if use_sp else sup_iter
         assert it is not None
         b = _to(next(it), device)
-        with torch.autocast(device.type, torch.bfloat16):
-            out = fwd(b["sq"], b["glob"], b["pv"] if model.plan is not None else None)
-        loss, logs = loss_fn(out, b, weights)
-        loss.backward()
+        # Gradient accumulation: the batch runs as `accum` equal micro-batches.
+        logs: dict[str, Tensor] = {}
+        for i in range(args.accum):
+            mb = {k: v.chunk(args.accum)[i] for k, v in b.items()}
+            with _autocast(device):
+                out = fwd(mb["sq"], mb["glob"], mb["pv"] if model.plan is not None else None)
+            loss, mlogs = loss_fn(out, mb, weights)
+            (loss / args.accum).backward()
+            for k, v in mlogs.items():
+                logs[k] = logs[k] + v / args.accum if k in logs else v / args.accum
         gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
         for o in optimizers:
             o.step()
@@ -371,7 +394,7 @@ def add_model_args(ap: argparse.ArgumentParser) -> None:
     g.add_argument("--residual", choices=["attnres", "prenorm"], default=d.residual)
     g.add_argument("--attnres-block", type=int, default=d.attnres_block,
                    help="sublayers per AttnRes source, 1 = Full AttnRes")
-    g.add_argument("--no-geo-gate", action="store_true")
+    g.add_argument("--no-smolgen", action="store_true", help="no position-dependent attention bias (ablation)")
     g.add_argument("--plan-codes", type=int, default=d.plan_codes, help="0 disables the plan codebook")
     g.add_argument("--plan-dim", type=int, default=d.plan_dim)
     g.add_argument("--plan-plies", type=int, default=d.plan_plies)
@@ -383,21 +406,25 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--buffer", help="self-play chunk directory")
     ap.add_argument("--mix", type=float, default=0.5, help="P(self-play batch) when both are given")
     ap.add_argument("--window", type=int, default=300_000, help="newest self-play positions to sample")
-    ap.add_argument("--out", default="checkpoints/sup")
+    ap.add_argument("--q-ratio", type=float, default=0.0,
+                    help="self-play value target = q_ratio * search value + (1 - q_ratio) * game result")
+    ap.add_argument("--out", default=f"{CKPT_DIR}/sup")
     ap.add_argument("--resume", help="continue a run (model + optimizer + step)")
     ap.add_argument("--init", help="start from these weights (new optimizer, non-strict)")
-    ap.add_argument("--device", default="cuda")
-    ap.add_argument("--steps", type=int, default=200_000)
-    ap.add_argument("--batch", type=int, default=512)
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--device", default="cuda", help="cuda, cpu or tpu (TorchTPU)")
+    ap.add_argument("--steps", type=int, default=150_000)
+    ap.add_argument("--batch", type=int, default=1024)
+    ap.add_argument("--accum", type=int, default=2,
+                    help="micro-batches per step (batch/accum per forward); compiled batch 1024 needs ~15 GB")
+    ap.add_argument("--lr", type=float, default=7e-4)
     ap.add_argument("--wd", type=float, default=0.1)
     ap.add_argument("--warmup", type=int, default=2000)
-    ap.add_argument("--decay-frac", type=float, default=0.2)
+    ap.add_argument("--decay-frac", type=float, default=0.3)
     ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
                     help="torch.compile the model (slow first step)")
     ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=True,
-                    help="activation checkpointing per sublayer (needed for batch 512 at 24 layers in 12 GB)")
+                    help="activation checkpointing per sublayer (needed for batch 512+ in 12 GB)")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--eval-every", type=int, default=5000)

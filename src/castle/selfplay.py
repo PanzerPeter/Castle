@@ -3,10 +3,12 @@
 Each worker process runs `concurrent` games at once and searches all of them
 in one batched MCTS step. Playout-cap randomisation (KataGo): a fraction of
 moves get a full search and are recorded as training targets, the rest get a
-fast search without noise and are not recorded.
+fast search without noise and are not recorded. Full searches always spend
+their whole budget so every target has the same quality; fast searches past
+the sampling plies stop once no other move can overtake the best one.
 
 `loop`: generate with the current best net -> train on the replay window ->
-gate the candidate against the best -> promote if it scores enough.
+gate the candidate against the best -> promote unless it is significantly worse.
 """
 
 from __future__ import annotations
@@ -28,7 +30,8 @@ import numpy as np
 
 from . import log
 from .data import MAX_PLAN, _empty_sample, future_labels
-from .encode import encode, legal_padded
+from .encode import legal_padded
+from .model import CKPT_DIR
 
 POLICY_TOPK = 48
 
@@ -48,6 +51,7 @@ class SelfPlayConfig:
     dirichlet_eps: float = 0.25
     leaves_per_step: int = 2
     chunk_games: int = 32
+    pipeline: bool = False  # overlap CPU tree work with device batches in one process (TPU)
     openings: list[str] = field(default_factory=list)  # optional FENs or UCI lines to start from
 
 
@@ -145,7 +149,7 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
     (atomically, at most 1x/s) for the live web view.
     """
     from .model import load_checkpoint
-    from .search import MCTS, Evaluator, SearchConfig, run
+    from .search import MCTS, Budget, Evaluator, SearchConfig, run
 
     rng = random.Random(seed)
     np.random.seed(seed)
@@ -169,16 +173,21 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
                                               "resigned", "would_resign", "false_resign")}
     chunk_id = finished_in_chunk = 0
     t0 = time.time()
-    last_print = 0.0
+
+    full_budget = Budget.fixed(cfg.playouts_full)
+    fast_sampled = Budget.fixed(cfg.playouts_fast)  # the visit distribution is sampled from: keep it whole
+    fast_greedy = Budget.pruned(cfg.playouts_fast)
 
     while games:
-        # A forced move needs no search and its trivial policy target is not worth recording.
+        # A forced move needs no search (every budget stops at once) and its trivial
+        # policy target is not worth recording.
         forced = [g.tree.board.legal_moves.count() == 1 for g in games]
         full = [rng.random() < cfg.p_full and not fc for fc in forced]
         for g, f in zip(games, full):
             g.tree.cfg = full_cfg if f else fast_cfg
         run([g.tree for g in games], ev,
-            [1 if fc else cfg.playouts_full if f else cfg.playouts_fast for f, fc in zip(full, forced)])
+            [full_budget if f else fast_sampled if g.tree.board.ply() < cfg.temp_plies else fast_greedy
+             for g, f in zip(games, full)], pipeline=cfg.pipeline)
 
         still: list[_Game] = []
         for g, f in zip(games, full):
@@ -186,17 +195,17 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
             board = t.board
             wdl = t.root_wdl()
             q = float(wdl[0] - wdl[2])
-            if f and t.root.P is not None:
+            if f and t.expanded:
                 N = t.visits()
                 top = np.argsort(-N)[:POLICY_TOPK]
                 top = top[N[top] > 0]
-                enc = encode(board)
+                sq, glob, idx = t.tree.root_features()
                 pol_idx = np.full(POLICY_TOPK, -1, np.int16)
                 pol_p = np.zeros(POLICY_TOPK, np.float32)
-                pol_idx[: len(top)] = t.root.idx[top]
+                pol_idx[: len(top)] = idx[top]
                 pol_p[: len(top)] = N[top] / N[top].sum()
                 g.records.append({"ply": len(board.move_stack), "board": board.copy(stack=False),
-                                  "sq": enc.sq, "glob": enc.glob, "legal": legal_padded(enc.idx),
+                                  "sq": sq, "glob": glob, "legal": legal_padded(idx),
                                   "pol_idx": pol_idx, "pol_p": pol_p, "q": wdl.astype(np.float32)})
 
             # Only full searches decide resignation: fast-search values are too noisy.
@@ -233,6 +242,7 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
             key = {1.0: "white", 0.5: "draw", 0.0: "black"}[g.result]
             stats[key] += 1
             finished_in_chunk += 1
+            log.tick()
             recent = [{"result": {1.0: "1-0", 0.5: "1/2", 0.0: "0-1"}[g.result],
                        "plies": len(t.board.move_stack)}, *recent[:19]]
             if finished_in_chunk >= cfg.chunk_games and done_samples:
@@ -246,10 +256,6 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
         if live_file and time.time() - last_live > LIVE_EVERY:
             last_live = time.time()
             _write_json(Path(live_file), _live_snapshot(games, recent, stats, n_games, last_live - t0, tag))
-        if stats["games"] % 16 == 0 and stats["games"] != last_print:
-            last_print = stats["games"]
-            el = time.time() - t0
-            print(f"[{tag}] {stats['games']}/{n_games} games, {stats['games'] / el * 60:.1f}/min", flush=True)
 
     if live_file:  # final state, the throttle may have skipped it
         _write_json(Path(live_file), _live_snapshot([], recent, stats, n_games, time.time() - t0, tag))
@@ -266,6 +272,7 @@ def _gen_worker(job: tuple[str, str, int, dict[str, Any], int, str, str, str | N
 
 def generate_parallel(ckpt: str, out_dir: str, n_games: int, workers: int, cfg: SelfPlayConfig,
                       tag: str, device: str = "cuda", live_dir: Path | None = None) -> dict[str, float]:
+    log.check_workers(device, workers)
     per = [n_games // workers + (1 if i < n_games % workers else 0) for i in range(workers)]
     seed0 = int(time.time())
     if live_dir:
@@ -275,9 +282,7 @@ def generate_parallel(ckpt: str, out_dir: str, n_games: int, workers: int, cfg: 
     jobs = [(ckpt, out_dir, n, asdict(cfg), seed0 + i, f"{tag}_w{i}", device,
              str(live_dir / f"w{i}.json") if live_dir else None)
             for i, n in enumerate(per) if n > 0]
-    ctx = mp.get_context("spawn")
-    with ctx.Pool(len(jobs)) as pool:
-        parts = pool.map(_gen_worker, jobs)
+    parts = log.pool_map(_gen_worker, jobs, n_games, f"self-play {tag}")
     total: dict[str, float] = {}
     for p in parts:
         for k, v in p.items():
@@ -291,6 +296,7 @@ def generate_parallel(ckpt: str, out_dir: str, n_games: int, workers: int, cfg: 
 def rl_loop(args: argparse.Namespace) -> None:
     from . import train as train_mod
     from .match import OPENINGS, MatchSpec, elo_diff, run_match
+    from .search import Budget
 
     work = Path(args.work)
     buf, tdir = work / "buffer", work / "train"
@@ -334,17 +340,19 @@ def rl_loop(args: argparse.Namespace) -> None:
         # trains twice nor skips training. Derived from the checkpoint's own step, so it
         # stays right if train/ was reset.
         latest = tdir / "latest.pt"
+        mix = _mix_at(args, gen)
         if state.get("train_gen") != gen:
-            sp_frac = args.mix if args.data else 1.0
+            sp_frac = mix if args.data else 1.0
             new = max(1, math.ceil(stats["positions"] * args.reuse / (args.batch * sp_frac)))
             state.update(train_gen=gen, train_target=_ckpt_step(latest) + new)
             _write_json(state_f, state)
         targs = ["--buffer", str(buf), "--out", str(tdir), "--steps", str(state["train_target"]),
-                 "--window", str(args.window), "--batch", str(args.batch), "--lr", str(args.lr),
-                 "--warmup", "0", "--decay-frac", "0", "--eval-every", str(10**9),
+                 "--window", str(args.window), "--batch", str(args.batch), "--accum", "1", "--lr", str(args.lr),
+                 "--warmup", str(args.warmup), "--decay-frac", "0", "--q-ratio", str(args.q_ratio),
+                 "--eval-every", str(10**9),
                  "--save-every", str(10**9), "--workers", str(args.train_workers),
                  "--device", args.device]  # saves once, at the target step
-        targs += ["--data", args.data or "", "--mix", str(args.mix),
+        targs += ["--data", args.data or "", "--mix", str(mix),
                   "--compile" if args.compile else "--no-compile"]
         targs += ["--resume", str(latest)] if latest.exists() else ["--init", str(best), *_model_flags(best)]
         # Train in a child process: its exit returns all GPU memory (compile/CUDA-graph
@@ -353,15 +361,21 @@ def rl_loop(args: argparse.Namespace) -> None:
         with ProcessPoolExecutor(1, mp_context=mp.get_context("spawn")) as ex:
             candidate = ex.submit(train_mod.train, train_mod.parser().parse_args(targs)).result()
 
+        # Gating only guards against regressions: the candidate is promoted unless its
+        # 95 % interval lies entirely below 0 Elo. A "must beat by 55 %" gate needs about
+        # +35 Elo per generation and kept the old loop at its first network (0 of 13).
         phase("gating", gen)
-        spec = MatchSpec(str(candidate), args.gate_playouts, b_ckpt=str(best),
-                         b_playouts=args.gate_playouts, device=args.device)
-        res = run_match(spec, args.gate_games, args.workers, seed=gen)
-        score = sum(r for r, _ in res) / len(res)
-        promoted = score >= args.gate_threshold
-        elo, hw = elo_diff(score, len(res))
-        print(f"gate: candidate scored {100 * score:.1f} % (Elo {elo:+.0f} +/- {hw:.0f}) -> "
-              f"{'PROMOTED' if promoted else 'kept best'}", flush=True)
+        score: float | None = None
+        promoted = True
+        if args.gate_games:
+            gate = Budget.fixed(args.gate_playouts)
+            spec = MatchSpec(str(candidate), gate, b_ckpt=str(best), b_budget=gate, device=args.device,
+                             concurrent=math.ceil(args.gate_games / args.workers))  # all games at once
+            score = run_match(spec, args.gate_games, args.workers, seed=gen, desc=f"gate g{gen:04d}").score()
+            elo, hw = elo_diff(score, args.gate_games)
+            promoted = elo + hw >= 0
+            print(f"gate: candidate scored {100 * score:.1f} % (Elo {elo:+.0f} +/- {hw:.0f}) -> "
+                  f"{'PROMOTED' if promoted else 'kept best (significantly worse)'}", flush=True)
         if promoted:
             shutil.copy(candidate, work / f"best_g{gen:04d}.pt")
             shutil.copy(candidate, best.with_suffix(".tmp"))
@@ -375,10 +389,17 @@ def rl_loop(args: argparse.Namespace) -> None:
 
     log.summary("self-play loop complete", [
         ("generations", f"{state['gen']} total, {state['promotions']} promoted"),
-        *[(f"gen {h['gen']}", f"gate {100 * h['gate_score']:.1f} % -> {'promoted' if h['promoted'] else 'kept'}")
+        *[(f"gen {h['gen']}", ("no gate" if h["gate_score"] is None else f"gate {100 * h['gate_score']:.1f} %")
+           + f" -> {'promoted' if h['promoted'] else 'kept'}")
           for h in state["history"][-10:]],
         ("best model", best), ("state", state_f)])
     phase("finished", state["gen"])
+
+
+def _mix_at(args: argparse.Namespace, gen: int) -> float:
+    """P(self-play batch) for a generation: rises linearly from --mix to --mix-final."""
+    frac = min(1.0, gen / args.mix_gens) if args.mix_gens > 0 else 1.0
+    return float(args.mix + (args.mix_final - args.mix) * frac)
 
 
 def _calibrate_resign(state: dict[str, Any], stats: dict[str, float], resign_q: float) -> None:
@@ -423,8 +444,8 @@ def _model_flags(ckpt: Path) -> list[str]:
              "--ffn", c["ffn"], "--ffn-mult", str(c["ffn_mult"]), "--residual", c["residual"],
              "--attnres-block", str(c["attnres_block"]), "--plan-codes", str(c["plan_codes"]),
              "--plan-dim", str(c["plan_dim"]), "--plan-plies", str(c["plan_plies"])]
-    if not c["geo_gate"]:
-        flags.append("--no-geo-gate")
+    if not c["smolgen"]:
+        flags.append("--no-smolgen")
     return flags
 
 
@@ -434,7 +455,7 @@ def _sp_config(args: argparse.Namespace) -> SelfPlayConfig:
         openings = [ln.strip() for ln in Path(args.openings).read_text().splitlines() if ln.strip()]
     return SelfPlayConfig(concurrent=args.concurrent, playouts_full=args.playouts,
                           playouts_fast=args.playouts_fast, p_full=args.p_full,
-                          max_plies=args.max_plies, openings=openings)
+                          max_plies=args.max_plies, openings=openings, pipeline=args.pipeline)
 
 
 def main() -> None:
@@ -446,7 +467,7 @@ def main() -> None:
     gen.add_argument("--games", type=int, default=256)
     gen.add_argument("--tag", default="manual")
     loop = sub.add_parser("loop", help="generate -> train -> gate, repeated")
-    loop.add_argument("--init", default="checkpoints/sup/latest.pt", help="starting checkpoint (e.g. supervised)")
+    loop.add_argument("--init", default=f"{CKPT_DIR}/sup/latest.pt", help="starting checkpoint (e.g. supervised)")
     loop.add_argument("--work", default="rl")
     loop.add_argument("--generations", type=int, default=50)
     loop.add_argument("--games", type=int, default=1024, help="self-play games per generation")
@@ -454,18 +475,24 @@ def main() -> None:
                       help="average times each new self-play position is trained on (sets steps per generation)")
     loop.add_argument("--window", type=int, default=300_000, help="newest self-play positions to sample")
     loop.add_argument("--batch", type=int, default=512)
-    # Supervised training decays to ~0 from 1e-3. Restarting at 2e-4 knocked the net out of
-    # that minimum (-115 Elo at gen 0), so fine-tune at 2 % of the supervised peak.
-    loop.add_argument("--lr", type=float, default=2e-5)
+    # Supervised training decays to ~0 from 1e-3. 2e-4 without warmup knocked the net out of
+    # that minimum (-115 Elo at gen 0); 2e-5 barely moved it (13 generations, 0 promotions).
+    # 5e-5 sits between the two, and the warmup protects the fresh optimizer of generation 0.
+    loop.add_argument("--lr", type=float, default=5e-5)
+    loop.add_argument("--warmup", type=int, default=200, help="warmup steps at the start of the RL run")
+    # Value target = q_ratio * search value + (1 - q_ratio) * game result. Leela's q_ratio
+    # (lczero-training); 0.2 is the value its published runs used.
+    loop.add_argument("--q-ratio", type=float, default=0.2)
     loop.add_argument("--train-workers", type=int, default=4)
     loop.add_argument("--data", default="data/evals",
                       help="also mix in supervised shards (keeps the net anchored), '' for none")
-    loop.add_argument("--mix", type=float, default=0.5, help="P(self-play batch) when --data is set")
+    loop.add_argument("--mix", type=float, default=0.5, help="P(self-play batch) when --data is set, generation 0")
+    loop.add_argument("--mix-final", type=float, default=0.8, help="P(self-play batch) from --mix-gens on")
+    loop.add_argument("--mix-gens", type=int, default=10, help="generations over which --mix rises to --mix-final")
     loop.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True,
                       help="torch.compile the training phase (2.9x faster steps, about a minute to compile)")
-    loop.add_argument("--gate-games", type=int, default=100)
+    loop.add_argument("--gate-games", type=int, default=100, help="0 skips the gate (always promote)")
     loop.add_argument("--gate-playouts", type=int, default=200)
-    loop.add_argument("--gate-threshold", type=float, default=0.55)
     for p in (gen, loop):
         # 8 overlaps the CPU tree search of some workers with GPU batches of others:
         # 5.35k playouts/s vs 4.7k at 4 (RTX 5070, ~5.2k evals/s raw), 4.7 GB VRAM
@@ -476,7 +503,9 @@ def main() -> None:
         p.add_argument("--p-full", type=float, default=0.25)
         p.add_argument("--max-plies", type=int, default=400)
         p.add_argument("--openings", help="file with one FEN or UCI move line per row")
-        p.add_argument("--device", default="cuda")
+        p.add_argument("--device", default="cuda", help="cuda, cpu or tpu (TorchTPU, one worker)")
+        p.add_argument("--pipeline", action="store_true",
+                       help="search games in two halves so the device and the CPU overlap (use with --workers 1)")
         p.add_argument("--watch", type=int, nargs="?", const=8001, metavar="PORT",
                        help="serve a live view of the self-play boards (default port 8001)")
         p.add_argument("--watch-host", default="127.0.0.1")

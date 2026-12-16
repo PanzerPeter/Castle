@@ -2,10 +2,56 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing as mp
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from tqdm import tqdm
 
 WIDTH = 72
+
+_progress: Any = None  # shared [items done, points] in pool workers, see pool_map
+
+
+def _init_progress(arr: Any) -> None:
+    global _progress
+    _progress = arr
+
+
+def tick(points: float = 0.0) -> None:
+    """Count one finished item (game) towards the pool_map bar; no-op outside it."""
+    if _progress is not None:
+        with _progress.get_lock():
+            _progress[0] += 1
+            _progress[1] += points
+
+
+def pool_map(fn: Callable[[Any], Any], jobs: list[Any], total: int, desc: str, unit: str = "game",
+             score: bool = False) -> list[Any]:
+    """`Pool.map` over spawned processes with one tqdm bar for all of them.
+
+    Workers report progress with `tick()`. `score` shows the points ticked so far.
+    """
+    ctx = mp.get_context("spawn")
+    arr = ctx.Array("d", 2)
+    with (ctx.Pool(len(jobs), initializer=_init_progress, initargs=(arr,)) as pool,
+          tqdm(total=total, desc=desc, unit=unit, dynamic_ncols=True, smoothing=0.1) as bar):
+        res = pool.map_async(fn, jobs)
+        while True:
+            res.wait(0.5)
+            n, pts = int(arr[0]), arr[1]
+            if score and n:
+                bar.set_postfix_str(f"score {pts:g}/{n} ({100 * pts / n:.1f} %)", refresh=False)
+            bar.update(n - bar.n)
+            if res.ready():
+                return res.get()
+
+
+def check_workers(device: str, workers: int) -> None:
+    """A TPU chip is owned by one process: batch more games in it instead."""
+    if device.startswith("tpu") and workers > 1:
+        raise SystemExit(f"--device {device} serves one process: use --workers 1 and raise --concurrent")
 
 
 def quiet() -> None:

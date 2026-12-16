@@ -1,8 +1,8 @@
 """Deep-narrow square-token transformer with Attention Residuals.
 
 Tokens: 1 global feature token + 64 square tokens.
-Trunk: pre-norm blocks (attention with a learned chess-geometry bias, then a
-ReLU^2 or SwiGLU FFN). Residual aggregation is either standard PreNorm
+Trunk: pre-norm blocks (attention with a smolgen position-dependent bias, then
+a ReLU^2 or SwiGLU FFN). Residual aggregation is either standard PreNorm
 (`residual="prenorm"`) or Attention Residuals (arXiv 2603.15031):
 
     h_l = sum_i softmax_i(w_l . RMSNorm(v_i)) * v_i
@@ -18,6 +18,7 @@ threat map, and an optional VQ plan codebook (rotation trick, arXiv 2410.06424).
 
 from __future__ import annotations
 
+import contextlib
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -31,18 +32,29 @@ from torch.utils.checkpoint import checkpoint
 from .encode import GLOB_SCALE, MIRROR, N_GLOB_FEAT, N_SQ_FEAT, POLICY_SIZE, SQ_SCALE
 
 N_TOKENS = 65  # global + 64 squares
+# Architecture generation. Bump it on an incompatible change: new checkpoints then
+# default to checkpoints/v<VERSION>/, older generations stay in their own folders.
+VERSION = 2
+CKPT_DIR = f"checkpoints/v{VERSION}"
 
 
 @dataclass
 class ModelConfig:
-    d: int = 256
-    layers: int = 24
-    heads: int = 8
+    d: int = 288
+    layers: int = 18
+    heads: int = 9  # head size 32
     ffn: str = "relu2"  # "relu2" | "swiglu"
     ffn_mult: float = 4.0  # hidden = ffn_mult * d (swiglu uses 2/3 of that per branch)
     residual: str = "attnres"  # "attnres" | "prenorm"
     attnres_block: int = 6  # sublayers per AttnRes source (Block AttnRes); 1 = Full AttnRes
-    geo_gate: bool = True  # global token modulates the geometry bias per head
+    smolgen: bool = True  # position-dependent attention bias (Leela BT nets)
+    # Sizes are the lczero-training defaults (tfprocess.py smolgen_* options).
+    smolgen_channels: int = 16
+    smolgen_hidden: int = 128
+    smolgen_gen: int = 128
+    # v1 attention bias: a learned table over (file, rank) offsets, scaled per head by
+    # the global token. Replaced by smolgen in v2; kept so v1 checkpoints still load.
+    geo: bool = False
     policy_dim: int = 64
     head_hidden: int = 256
     plan_codes: int = 0  # 0 disables the plan codebook
@@ -55,6 +67,37 @@ class ModelConfig:
 # ---------------------------------------------------------------- blocks
 
 
+def _head_norm(x: Tensor, w: Tensor, eps: float = 1e-6) -> Tensor:
+    """Per-head RMSNorm (QK-norm); faster than nn.RMSNorm for head_dim 32."""
+    return x * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps).to(x.dtype) * w.to(x.dtype)
+
+
+class Smolgen(nn.Module):
+    """Attention bias generated from the whole position, one (64, 64) map per head.
+
+    Follows lczero-training (tfprocess.py smolgen_weights): per-square compression,
+    flatten, two swish + LayerNorm layers, then a 64*64 projection shared by every
+    layer (owned by the trunk and passed in).
+    """
+
+    def __init__(self, d: int, heads: int, channels: int, hidden: int, gen: int) -> None:
+        super().__init__()
+        self.heads, self.gen = heads, gen
+        self.compress = nn.Linear(d, channels, bias=False)
+        self.hidden = nn.Linear(64 * channels, hidden)
+        # eps 1e-3 is the Keras LayerNormalization default used by the reference.
+        self.hidden_norm = nn.LayerNorm(hidden, eps=1e-3)
+        self.gen_from = nn.Linear(hidden, heads * gen)
+        self.gen_norm = nn.LayerNorm(heads * gen, eps=1e-3)
+
+    def forward(self, s: Tensor, shared: nn.Linear) -> Tensor:  # s: (B, 64, d)
+        B = s.shape[0]
+        h = self.hidden_norm(F.silu(self.hidden(self.compress(s).reshape(B, -1))))
+        g = self.gen_norm(F.silu(self.gen_from(h))).view(B, self.heads, self.gen)
+        out: Tensor = shared(g).view(B, self.heads, 64, 64)
+        return out
+
+
 def _rel_index() -> Tensor:
     sq = torch.arange(64)
     f, r = sq % 8, sq // 8
@@ -63,16 +106,12 @@ def _rel_index() -> Tensor:
     return (dr * 15 + df).long()  # (64, 64) in [0, 225)
 
 
-def _head_norm(x: Tensor, w: Tensor, eps: float = 1e-6) -> Tensor:
-    """Per-head RMSNorm (QK-norm); faster than nn.RMSNorm for head_dim 32."""
-    return x * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + eps).to(x.dtype) * w.to(x.dtype)
-
-
 class Attention(nn.Module):
     rel: Tensor
 
-    def __init__(self, d: int, heads: int, geo: bool, geo_gate: bool) -> None:
+    def __init__(self, cfg: ModelConfig, pos_bias: bool) -> None:
         super().__init__()
+        d, heads = cfg.d, cfg.heads
         self.h, self.hd = heads, d // heads
         self.q = nn.Linear(d, d, bias=False)
         self.k = nn.Linear(d, d, bias=False)
@@ -80,26 +119,25 @@ class Attention(nn.Module):
         self.o = nn.Linear(d, d, bias=False)
         self.q_norm = nn.Parameter(torch.ones(self.hd))
         self.k_norm = nn.Parameter(torch.ones(self.hd))
-        self.geo = nn.Parameter(torch.zeros(heads, 225)) if geo else None
-        self.gate = nn.Linear(d, heads) if geo and geo_gate else None
-        if self.gate is not None:
-            nn.init.zeros_(self.gate.weight)
-            nn.init.zeros_(self.gate.bias)
-        self.register_buffer("rel", _rel_index(), persistent=False)
+        self.smolgen = (Smolgen(d, heads, cfg.smolgen_channels, cfg.smolgen_hidden, cfg.smolgen_gen)
+                        if pos_bias and cfg.smolgen else None)
+        self.geo = nn.Parameter(torch.zeros(heads, 225)) if pos_bias and cfg.geo else None
+        self.gate = nn.Linear(d, heads) if self.geo is not None else None
+        if self.geo is not None:
+            self.register_buffer("rel", _rel_index(), persistent=False)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, smol_gen: nn.Linear | None) -> Tensor:
         B, T, D = x.shape
         q = _head_norm(self.q(x).view(B, T, self.h, self.hd), self.q_norm).transpose(1, 2)
         k = _head_norm(self.k(x).view(B, T, self.h, self.hd), self.k_norm).transpose(1, 2)
         v = self.v(x).view(B, T, self.h, self.hd).transpose(1, 2)
         mask = None
-        if self.geo is not None:
+        if self.smolgen is not None and smol_gen is not None:
+            # Square-square bias only; the global token's row and column stay unbiased.
+            mask = F.pad(self.smolgen(x[:, 1:], smol_gen), (1, 0, 1, 0)).to(q.dtype)
+        elif self.geo is not None and self.gate is not None:
             bias = F.pad(self.geo[:, self.rel], (1, 0, 1, 0))  # (H, 65, 65), global row/col 0
-            if self.gate is not None:
-                scale = 1 + self.gate(x[:, 0])  # (B, H)
-                mask = (scale[:, :, None, None] * bias).to(q.dtype)
-            else:
-                mask = bias.to(q.dtype).expand(B, -1, -1, -1)
+            mask = ((1 + self.gate(x[:, 0]))[:, :, None, None] * bias).to(q.dtype)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         out: Tensor = self.o(y.transpose(1, 2).reshape(B, T, D))
         return out
@@ -160,14 +198,15 @@ def _inv_rms(v: Tensor, eps: float = 1e-6) -> Tensor:
 
 
 class Trunk(nn.Module):
-    def __init__(self, cfg: ModelConfig, n_layers: int, geo: bool) -> None:
+    def __init__(self, cfg: ModelConfig, n_layers: int, pos_bias: bool) -> None:
         super().__init__()
         self.cfg = cfg
         d = cfg.d
         self.subs = nn.ModuleList()
         self.norms = nn.ModuleList()
+        self.smol_gen = nn.Linear(cfg.smolgen_gen, 64 * 64, bias=False) if pos_bias and cfg.smolgen else None
         for _ in range(n_layers):
-            self.subs.append(Attention(d, cfg.heads, geo, cfg.geo_gate))
+            self.subs.append(Attention(cfg, pos_bias))
             self.norms.append(nn.RMSNorm(d))
             self.subs.append(FFN(d, cfg.ffn, cfg.ffn_mult))
             self.norms.append(nn.RMSNorm(d))
@@ -179,13 +218,17 @@ class Trunk(nn.Module):
         self.out_norm = nn.RMSNorm(d)
         self.grad_ckpt = False  # recompute sublayers in backward to save activation memory
 
-    def _sub(self, j: int, h: Tensor) -> Tensor:
-        sub, norm = self.subs[j], self.norms[j]
-        if self.grad_ckpt and self.training and torch.is_grad_enabled():
-            out: Tensor = checkpoint(lambda t: sub(norm(t)), h, use_reentrant=False)
-            return out
-        out = sub(norm(h))
+    def _call(self, j: int, x: Tensor) -> Tensor:
+        sub = self.subs[j]
+        out: Tensor = sub(x, self.smol_gen) if isinstance(sub, Attention) else sub(x)
         return out
+
+    def _sub(self, j: int, h: Tensor) -> Tensor:
+        norm = self.norms[j]
+        if self.grad_ckpt and self.training and torch.is_grad_enabled():
+            out: Tensor = checkpoint(lambda t: self._call(j, norm(t)), h, use_reentrant=False)
+            return out
+        return self._call(j, norm(h))
 
     def forward(self, x: Tensor) -> Tensor:
         if not self.attnres:
@@ -259,7 +302,7 @@ class Trunk(nn.Module):
         seal(0)
         k, partial = 1, False
         for j in range(n_sub):
-            y = self.subs[j](self.norms[j](mix(j, k, partial)))
+            y = self._call(j, self.norms[j](mix(j, k, partial)))
             if partial:
                 buf[k] += y
             else:
@@ -397,8 +440,8 @@ class PlanModule(nn.Module):
         self.P = P
         self.move_emb = nn.Embedding(POLICY_SIZE + 1, d)  # last row = padding
         self.ply_emb = nn.Parameter(torch.zeros(P + 1, d))
-        enc_cfg = ModelConfig(**{**asdict(cfg), "residual": "prenorm", "geo_gate": False})
-        self.encoder = Trunk(enc_cfg, cfg.plan_layers, geo=False)
+        enc_cfg = ModelConfig(**{**asdict(cfg), "residual": "prenorm"})
+        self.encoder = Trunk(enc_cfg, cfg.plan_layers, pos_bias=False)  # 7 tokens, not 64 squares
         self.to_z = nn.Linear(d, cfg.plan_dim)
         self.vq = RotationVQ(cfg.plan_codes, cfg.plan_dim)
         self.from_z = nn.Linear(cfg.plan_dim, d)
@@ -454,7 +497,7 @@ class ChessNet(nn.Module):
         self.register_buffer("sq_scale", torch.as_tensor(SQ_SCALE), persistent=False)
         self.register_buffer("glob_scale", torch.as_tensor(GLOB_SCALE), persistent=False)
         self.register_buffer("mirror", torch.as_tensor(MIRROR), persistent=False)
-        self.trunk = Trunk(cfg, cfg.layers, geo=True)
+        self.trunk = Trunk(cfg, cfg.layers, pos_bias=True)
 
         self.policy = PolicyHead(d, cfg.policy_dim)
         self.opp = PolicyHead(d, cfg.policy_dim)
@@ -467,9 +510,8 @@ class ChessNet(nn.Module):
 
     def _init_weights(self) -> None:
         n_sub = 2 * self.cfg.layers
-        keep_zero = {id(m.gate) for m in self.modules() if isinstance(m, Attention) and m.gate is not None}
         for name, m in self.named_modules():
-            if isinstance(m, nn.Linear) and id(m) not in keep_zero:
+            if isinstance(m, nn.Linear):
                 std = 0.02 / math.sqrt(n_sub) if name.endswith((".o", ".down")) else 0.02
                 nn.init.normal_(m.weight, std=std)
                 if m.bias is not None:
@@ -533,16 +575,15 @@ class ChessNet(nn.Module):
 def param_groups(model: nn.Module) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
     """Split parameters into (muon, adamw_decay, adamw_no_decay).
 
-    Muon: weight matrices of attention and FFN sublayers (the geometry gate excluded).
-    AdamW with decay: other 2D weights (input projections, heads).
-    AdamW without decay: norms, biases, embeddings, geometry tables, pseudo-queries.
+    Muon: q/k/v/o and FFN weight matrices of the sublayers.
+    AdamW with decay: other 2D weights (input projections, smolgen, heads).
+    AdamW without decay: norms, biases, embeddings, pseudo-queries.
     """
     muon_ids: set[int] = set()
     for m in model.modules():
         if isinstance(m, (Attention, FFN)):
-            gate = m.gate if isinstance(m, Attention) else None
             for child in m.children():
-                if isinstance(child, nn.Linear) and child is not gate:
+                if isinstance(child, nn.Linear):
                     muon_ids.add(id(child.weight))
     linear = {id(m.weight) for m in model.modules() if isinstance(m, nn.Linear)}
     muon, decay, no_decay = [], [], []
@@ -562,17 +603,40 @@ def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
+def get_device(name: str) -> torch.device:
+    """Device for a CLI name: "cuda", "cpu", or "tpu" (Cloud TPU through TorchTPU)."""
+    if name.startswith("tpu"):
+        with contextlib.suppress(ImportError):
+            import torch_tpu  # noqa: F401  # registers "tpu" when torch did not autoload it
+    return torch.device(name)
+
+
+def _to_cpu(x: Any) -> Any:
+    if isinstance(x, Tensor):
+        return x.detach().cpu()
+    if isinstance(x, dict):
+        return {k: _to_cpu(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return type(x)(_to_cpu(v) for v in x)
+    return x
+
+
 def save_checkpoint(path: str | Path, model: ChessNet, **extra: Any) -> None:
+    """Tensors are saved on the CPU, so a checkpoint from a TPU loads on a GPU box and back."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {k.removeprefix("_orig_mod."): v for k, v in model.state_dict().items()}
     tmp = path.with_suffix(".tmp")
-    torch.save({"config": asdict(model.cfg), "model": state, **extra}, tmp)
+    torch.save(_to_cpu({"config": asdict(model.cfg), "model": state, **extra}), tmp)
     tmp.replace(path)
 
 
 def load_checkpoint(path: str | Path, device: str | torch.device = "cpu") -> tuple[ChessNet, dict[str, Any]]:
     ck = torch.load(path, map_location=device, weights_only=False)
-    model = ChessNet(ModelConfig(**ck["config"])).to(device)
+    cfg = dict(ck["config"])
+    if "geo_gate" in cfg:  # v1 (geometry bias, no smolgen)
+        cfg.pop("geo_gate")
+        cfg.update(smolgen=False, geo=True)
+    model = ChessNet(ModelConfig(**cfg)).to(device)
     model.load_state_dict(ck["model"])
     return model, ck

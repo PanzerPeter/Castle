@@ -1,6 +1,6 @@
 [project]
 name = "castle"
-version = "0.1.0"
+version = "2.0.0"
 description = "CASTLE: council of analyst heads on a square-token transformer, with PUCT search"
 readme = "README.md"
 license = "MIT"
@@ -36,8 +36,18 @@ url = "https://download.pytorch.org/whl/cu128"
 explicit = true
 
 [build-system]
-requires = ["uv_build>=0.8,<0.12"]
-build-backend = "uv_build"
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[tool.maturin]
+# Rust core (move generation, features, search tree) built as castle._core.
+manifest-path = "rust/Cargo.toml"
+python-source = "src"
+module-name = "castle._core"
+
+[tool.uv]
+# Rebuild the extension when the Rust sources change.
+cache-keys = [{ file = "pyproject.toml" }, { file = "rust/Cargo.toml" }, { file = "rust/src/**/*.rs" }]
 
 [tool.mypy]
 strict = true

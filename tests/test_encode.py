@@ -20,18 +20,27 @@ def test_attack_counts_match_python_chess_both_sides():
     assert e.glob[GLOB_NAMES.index("in_check")] == 1
 
 
-def test_move_index_roundtrip_random_games():
+def test_random_games_match_python_chess():
+    """Legal moves, indices, attack counts and repetitions agree with python-chess."""
     rng = random.Random(1)
+    reps = GLOB_NAMES.index("repetitions")
     for _ in range(30):
         b = chess.Board()
         while not b.is_game_over() and b.ply() < 150:
             e = encode(b)
+            assert set(e.moves) == set(b.legal_moves)
             assert len(set(e.idx.tolist())) == len(e.moves)
             assert e.idx.max() < POLICY_SIZE
             for m, i in zip(e.moves, e.idx):
                 assert move_index(m, b.turn) == i
                 assert index_move(int(i), b) == m
-            b.push(rng.choice(e.moves))
+            flip = 0 if b.turn == chess.WHITE else 56
+            for s in chess.SQUARES:
+                assert e.sq[s ^ flip, 1] == len(b.attackers(b.turn, s))
+                assert e.sq[s ^ flip, 2] == len(b.attackers(not b.turn, s))
+            assert e.glob[reps] == (2 if b.is_repetition(3) else 1 if b.is_repetition(2) else 0)
+            quiet = [m for m in e.moves if not b.is_capture(m)]  # shuffling pieces makes repetitions
+            b.push(rng.choice(quiet if quiet and rng.random() < 0.5 else e.moves))
 
 
 def test_underpromotions_are_distinct():

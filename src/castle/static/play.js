@@ -5,6 +5,7 @@ const game = new Chess(); let human = 'w', orient = 'w', busy = false, lastMove;
 const color = c => c === 'w' ? 'white' : 'black';
 const cg = Chessground($('cg'), {movable: {free: false, showDests: true, events: {after: onUser}},
   premovable: {enabled: false}, highlight: {lastMove: true, check: true}, animation: {duration: 180}});
+new ResizeObserver(() => cg.redrawAll()).observe($('board'));
 function dests(){
   const m = new Map();
   if (busy || game.isGameOver() || game.turn() !== human) return m;

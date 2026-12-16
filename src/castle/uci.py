@@ -1,6 +1,6 @@
 """UCI engine: plays in Cute Chess, Arena, BanksiaGUI, cutechess-cli, lichess-bot.
 
-    castle-uci --ckpt checkpoints/sup/latest.pt
+    castle-uci --ckpt checkpoints/v2/sup/latest.pt
 """
 
 from __future__ import annotations
@@ -14,7 +14,8 @@ from typing import Any, TextIO
 
 import chess
 
-from .search import MCTS, Evaluator, SearchConfig, run
+from .search import (CACHE_SIZE, MAX_PLAYOUTS, MIN_PLAYOUTS, MCTS, UNBOUNDED, Budget, Evaluator, SearchConfig,
+                     run)
 
 NAME = "CASTLE"
 
@@ -29,8 +30,9 @@ class Engine:
     def __init__(self, ckpt: str | None, device: str, out: TextIO = sys.stdout) -> None:
         self.out = out
         self.opts: dict[str, Any] = {
-            "Checkpoint": ckpt or "", "Device": device, "Playouts": 800, "LeavesPerStep": 16,
-            "CPuct": 1.745, "PolicyTemp": 1.0, "PlanK": 0, "MoveOverheadMs": 50,
+            "Checkpoint": ckpt or "", "Device": device, "Playouts": 800, "MinPlayouts": MIN_PLAYOUTS,
+            "MaxPlayouts": MAX_PLAYOUTS, "LeavesPerStep": 16, "CPuct": 1.745, "PolicyTemp": 1.0, "PlanK": 0,
+            "MoveOverheadMs": 50, "CacheSize": CACHE_SIZE,
         }
         self.evaluator: Evaluator | None = None
         self.loaded_ckpt = ""
@@ -53,9 +55,10 @@ class Engine:
             raise RuntimeError("set the Checkpoint option (or pass --ckpt)")
         if self.evaluator is None or ck != self.loaded_ckpt:
             model, _ = load_checkpoint(ck, "cpu")
-            self.evaluator = Evaluator(model, str(self.opts["Device"]))
+            self.evaluator = Evaluator(model, str(self.opts["Device"]), cache_size=int(self.opts["CacheSize"]))
             self.loaded_ckpt = ck
             self.tree = None
+        self.evaluator.cache_size = int(self.opts["CacheSize"])
 
     def search_config(self) -> SearchConfig:
         return SearchConfig(cpuct_init=float(self.opts["CPuct"]),
@@ -94,23 +97,31 @@ class Engine:
 
     # ------------------------------------------------------------ go
 
-    def budget(self, args: dict[str, int], turn: chess.Color) -> tuple[float | None, int]:
-        """(seconds or None, playouts) for this move."""
+    def budget(self, args: dict[str, int], turn: chess.Color) -> Budget:
+        """Search budget for this move.
+
+        movetime and nodes are exact. Clock play plans a share of the remaining
+        time and may extend an unstable search up to that share times
+        MaxPlayouts / Playouts, never past a quarter of the clock. Without limits
+        the search adapts between MinPlayouts and MaxPlayouts around Playouts.
+        """
         overhead = int(self.opts["MoveOverheadMs"]) / 1000
         if "movetime" in args:
-            return max(0.01, args["movetime"] / 1000 - overhead), 10**9
+            return Budget.timed(max(0.01, args["movetime"] / 1000 - overhead))
         if "nodes" in args:
-            return None, args["nodes"]
+            return Budget.fixed(args["nodes"])
         if "infinite" in args:
-            return None, 10**9
+            return Budget.fixed(UNBOUNDED)
+        base, lo, hi = int(self.opts["Playouts"]), int(self.opts["MinPlayouts"]), int(self.opts["MaxPlayouts"])
         tkey, ikey = ("wtime", "winc") if turn == chess.WHITE else ("btime", "binc")
         if tkey in args:
             remaining = args[tkey] / 1000
             inc = args.get(ikey, 0) / 1000
             mtg = args.get("movestogo", 30)
-            t = remaining / max(mtg, 1) + 0.75 * inc
-            return max(0.01, min(t, remaining / 4) - overhead), 10**9
-        return None, int(self.opts["Playouts"])
+            planned = max(0.01, min(remaining / max(mtg, 1) + 0.75 * inc, remaining / 4) - overhead)
+            hard = min(planned * max(hi, base) / max(base, 1), remaining / 4 - overhead)
+            return Budget.adaptive_time(planned, hard, lo)
+        return Budget.adaptive_playouts(base, lo, hi)
 
     def go(self, tokens: list[str]) -> None:
         args: dict[str, int] = {}
@@ -127,48 +138,46 @@ class Engine:
                 i += 1
         self.ensure_loaded()
         board = self.board.copy()
-        seconds, playouts = self.budget(args, board.turn)
+        budget = self.budget(args, board.turn)
         self.stop_event.clear()
-        self.thread = threading.Thread(target=self._search, args=(board, seconds, playouts, "infinite" in args),
-                                       daemon=True)
+        self.thread = threading.Thread(target=self._search, args=(board, budget, "infinite" in args), daemon=True)
         self.thread.start()
 
-    def _search(self, board: chess.Board, seconds: float | None, playouts: int, infinite: bool) -> None:
+    def _search(self, board: chess.Board, budget: Budget, infinite: bool) -> None:
         assert self.evaluator is not None
         t = self._tree_for(board)
         self.tree = t
         start = time.time()
-        deadline = start + seconds if seconds is not None else None
         last_info = [start]
-        start_n = t.root.n
+        start_n = t.n
 
         def stop() -> bool:
             now = time.time()
             if now - last_info[0] > 0.5:
                 last_info[0] = now
-                self.info(t, now - start, t.root.n - start_n)
-            return self.stop_event.is_set() or (deadline is not None and now >= deadline)
+                self.info(t, now - start, t.n - start_n)
+            return self.stop_event.is_set()
 
-        if t.root.terminal is None:
-            run([t], self.evaluator, playouts, stop)
+        if t.terminal is None:
+            run([t], self.evaluator, budget, stop)
         while infinite and not self.stop_event.is_set():  # UCI: wait for "stop" on go infinite
             time.sleep(0.01)
-        self.info(t, time.time() - start, t.root.n - start_n)
-        if t.root.P is None or not t.root.moves:
+        self.info(t, time.time() - start, t.n - start_n)
+        if not t.expanded:
             self.send("bestmove 0000")
             return
         best = t.best_move()
         self.send(f"bestmove {best.uci()}")
 
     def info(self, t: MCTS, elapsed: float, new_nodes: int) -> None:
-        if t.root.P is None:
+        if not t.expanded:
             return
         wdl = t.root_wdl()
         q = float(wdl[0] - wdl[2])
         pv = t.principal_variation()
         nps = int(new_nodes / max(elapsed, 1e-3))
         permille = " ".join(str(int(round(1000 * x))) for x in wdl)
-        self.send(f"info depth {len(pv)} nodes {t.root.n} nps {nps} time {int(elapsed * 1000)} "
+        self.send(f"info depth {len(pv)} nodes {t.n} nps {nps} time {int(elapsed * 1000)} "
                   f"score cp {q_to_cp(q)} wdl {permille} pv {' '.join(m.uci() for m in pv)}")
 
     def stop(self) -> None:
@@ -191,11 +200,14 @@ class Engine:
             self.send(f"option name Checkpoint type string default {o['Checkpoint'] or '<empty>'}")
             self.send(f"option name Device type string default {o['Device']}")
             self.send("option name Playouts type spin default 800 min 1 max 100000000")
+            self.send(f"option name MinPlayouts type spin default {MIN_PLAYOUTS} min 1 max 100000000")
+            self.send(f"option name MaxPlayouts type spin default {MAX_PLAYOUTS} min 1 max 100000000")
             self.send("option name LeavesPerStep type spin default 16 min 1 max 256")
             self.send("option name CPuct type string default 1.745")
             self.send("option name PolicyTemp type string default 1.0")
             self.send("option name PlanK type spin default 0 min 0 max 16")
             self.send("option name MoveOverheadMs type spin default 50 min 0 max 5000")
+            self.send(f"option name CacheSize type spin default {CACHE_SIZE} min 0 max 100000000")
             self.send("uciok")
         elif cmd == "isready":
             try:

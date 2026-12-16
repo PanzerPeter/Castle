@@ -79,3 +79,19 @@ def test_param_groups_partition():
     assert sorted(got) == sorted(all_ids)
     assert all(p.ndim == 2 for p in mu)
     assert all(id(p) not in {id(x) for x in mu} for p in m.trunk.depth.parameters())
+
+
+def test_v1_checkpoint_loads_with_geometry_bias(tmp_path):
+    from dataclasses import asdict
+
+    from castle.model import load_checkpoint
+
+    # A v1 config has geo_gate and no smolgen keys; the bias must be built and loaded.
+    v1 = ChessNet(ModelConfig(**SMALL, smolgen=False, geo=True))
+    cfg = {k: v for k, v in asdict(v1.cfg).items() if not k.startswith("smolgen") and k != "geo"}
+    torch.save({"config": {**cfg, "geo_gate": True}, "model": v1.state_dict()}, tmp_path / "v1.pt")
+    model, _ = load_checkpoint(tmp_path / "v1.pt")
+    assert model.trunk.subs[0].geo is not None and model.trunk.smol_gen is None
+    sq, glob = _inputs()
+    v1.eval(), model.eval()
+    assert torch.equal(v1.infer(sq, glob)["policy"], model.infer(sq, glob)["policy"])

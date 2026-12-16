@@ -27,6 +27,7 @@ import chess
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
+from tqdm import tqdm
 
 from . import log
 from .encode import POLICY_SIZE, encode, legal_padded, move_index
@@ -153,7 +154,8 @@ def prep(src: str, out_dir: str, max_positions: int, shard_size: int, min_depth:
             n_shards += 1
             n_buf = 0
 
-    with _open_text(src) as f:
+    bar = tqdm(total=max_positions, unit="pos", unit_scale=True, dynamic_ncols=True, smoothing=0.05)
+    with _open_text(src) as f, bar:
         for line in f:
             if sample < 1.0 and rng.random() >= sample:
                 continue
@@ -167,10 +169,10 @@ def prep(src: str, out_dir: str, max_positions: int, shard_size: int, min_depth:
             buf[n_buf] = rec
             n_buf += 1
             n_total += 1
+            bar.update()
             if n_buf == shard_size:
                 flush()
-                rate = n_total / (time.time() - t0)
-                print(f"{n_total:,} positions, {n_shards} shards, {rate:,.0f}/s", flush=True)
+                bar.set_postfix(shards=n_shards, skipped=n_skipped)
             if n_total >= max_positions:
                 break
     flush()
@@ -357,10 +359,14 @@ class SelfPlayStream(IterableDataset):  # type: ignore[type-arg]
     """Infinite random batches from the newest self-play chunks holding `window` positions.
 
     Counted in positions, not chunks: chunk size varies with game length and resignations.
+    The value target mixes the game result with the root search value by `q_ratio`
+    (Leela's q_ratio), which cuts the noise of results in a draw-heavy buffer.
     """
 
-    def __init__(self, buffer_dir: Path, batch_size: int, window: int, reload_every: int = 200) -> None:
+    def __init__(self, buffer_dir: Path, batch_size: int, window: int, q_ratio: float = 0.0,
+                 reload_every: int = 200) -> None:
         self.dir, self.batch_size, self.window, self.reload_every = buffer_dir, batch_size, window, reload_every
+        self.q_ratio = q_ratio
 
     def _load(self) -> dict[str, np.ndarray]:
         files = sorted(self.dir.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -384,10 +390,10 @@ class SelfPlayStream(IterableDataset):  # type: ignore[type-arg]
                 data = self._load()
             n_batches += 1
             idx = rng.integers(0, len(data["sq"]), self.batch_size)
-            yield selfplay_batch(data, idx)
+            yield selfplay_batch(data, idx, self.q_ratio)
 
 
-def selfplay_batch(data: dict[str, np.ndarray], idx: np.ndarray) -> dict[str, torch.Tensor]:
+def selfplay_batch(data: dict[str, np.ndarray], idx: np.ndarray, q_ratio: float = 0.0) -> dict[str, torch.Tensor]:
     B = len(idx)
     policy = np.zeros((B, POLICY_SIZE), np.float32)
     pi, pp = data["pol_idx"][idx].astype(np.int64), data["pol_p"][idx].astype(np.float32)
@@ -396,7 +402,8 @@ def selfplay_batch(data: dict[str, np.ndarray], idx: np.ndarray) -> dict[str, to
     np.add.at(policy, (rows[valid], pi.reshape(-1)[valid]), pp.reshape(-1)[valid])
     out = {
         "sq": data["sq"][idx], "glob": data["glob"][idx], "legal": data["legal"][idx],
-        "policy": policy, "wdl": data["wdl"][idx].astype(np.float32),
+        "policy": policy,
+        "wdl": (1 - q_ratio) * data["wdl"][idx].astype(np.float32) + q_ratio * data["q"][idx].astype(np.float32),
         "q": data["q"][idx].astype(np.float32), "ml": data["ml"][idx].astype(np.float32),
         "opp": data["opp"][idx].astype(np.int64), "threat": data["threat"][idx].astype(np.float32),
         "threat_valid": data["threat_valid"][idx].astype(np.float32),
@@ -417,11 +424,11 @@ def main() -> None:
     ap.add_argument("src", nargs="?", default="data/lichess_db_eval.jsonl.zst",
                     help="lichess_db_eval.jsonl.zst (or .jsonl, or - for stdin)")
     ap.add_argument("out", nargs="?", default="data/evals", help="output directory")
-    ap.add_argument("--max-positions", type=int, default=30_000_000)
+    ap.add_argument("--max-positions", type=int, default=200_000_000)
     ap.add_argument("--shard-size", type=int, default=1_000_000)
     ap.add_argument("--min-depth", type=int, default=20)
-    ap.add_argument("--sample", type=float, default=0.08,
-                    help="keep each line with this probability (e.g. 0.08 for ~30M of ~420M)")
+    ap.add_argument("--sample", type=float, default=0.5,
+                    help="keep each line with this probability (0.5 keeps ~190M of the ~420M dump)")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     prep(args.src, args.out, args.max_positions, args.shard_size, args.min_depth, args.sample, args.seed)

@@ -1,0 +1,18 @@
+[package]
+name = "castle-core"
+version = "2.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"] }
+shakmaty = "0.30"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
