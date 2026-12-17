@@ -33,6 +33,8 @@ from .data import MAX_PLAN, _empty_sample, future_labels
 from .encode import legal_padded
 from .model import CKPT_DIR
 
+logger = log.get(__name__)
+
 POLICY_TOPK = 48
 
 
@@ -307,11 +309,10 @@ def rl_loop(args: argparse.Namespace) -> None:
     fresh: dict[str, Any] = {"gen": 0, "promotions": 0, "history": []}
     state: dict[str, Any] = json.loads(state_f.read_text()) if state_f.exists() else fresh
     cfg = _sp_config(args)
-    log.quiet()
     live = _start_watch(args, work)
     if args.gate_games > 2 * len(OPENINGS):
-        print(f"warning: --gate-games {args.gate_games} > 2 x {len(OPENINGS)} openings: "
-              "deterministic gate games will repeat", flush=True)
+        logger.warning("--gate-games %d > 2 x %d openings: deterministic gate games will repeat",
+                       args.gate_games, len(OPENINGS))
 
     def phase(name: str, gen: int) -> None:
         if live:
@@ -323,10 +324,10 @@ def rl_loop(args: argparse.Namespace) -> None:
         gen = state["gen"]
         cfg.resign_q = state.get("resign_q", cfg.resign_q)
         if state.get("selfplay_done") == gen:  # interrupted after self-play: reuse its chunks
-            print(f"\n=== generation {gen}: self-play already done, resuming at training", flush=True)
+            logger.info("generation %d: self-play already done, resuming at training", gen)
             stats = state["selfplay_stats"]
         else:
-            print(f"\n=== generation {gen}: self-play {args.games} games", flush=True)
+            logger.info("generation %d: self-play %d games", gen, args.games)
             phase("self-play", gen)
             stats = generate_parallel(str(best), str(buf), args.games, args.workers, cfg, f"g{gen:04d}",
                                       args.device, live)
@@ -351,6 +352,8 @@ def rl_loop(args: argparse.Namespace) -> None:
                  "--eval-every", str(10**9),
                  "--save-every", str(10**9), "--workers", str(args.train_workers),
                  "--device", args.device]  # saves once, at the target step
+        if args.log_file:
+            targs += ["--log-file", args.log_file]
         targs += ["--data", args.data or "", "--mix", str(mix),
                   "--compile" if args.compile else "--no-compile"]
         targs += ["--resume", str(latest)] if latest.exists() else ["--init", str(best), *_model_flags(best)]
@@ -373,8 +376,8 @@ def rl_loop(args: argparse.Namespace) -> None:
             score = run_match(spec, args.gate_games, args.workers, seed=gen, desc=f"gate g{gen:04d}").score()
             elo, hw = elo_diff(score, args.gate_games)
             promoted = elo + hw >= 0
-            print(f"gate: candidate scored {100 * score:.1f} % (Elo {elo:+.0f} +/- {hw:.0f}) -> "
-                  f"{'PROMOTED' if promoted else 'kept best (significantly worse)'}", flush=True)
+            logger.info("gate: candidate scored %.1f %% (Elo %+.0f +/- %.0f) -> %s", 100 * score, elo, hw,
+                        "PROMOTED" if promoted else "kept best (significantly worse)")
         if promoted:
             shutil.copy(candidate, work / f"best_g{gen:04d}.pt")
             shutil.copy(candidate, best.with_suffix(".tmp"))
@@ -384,7 +387,7 @@ def rl_loop(args: argparse.Namespace) -> None:
         state.setdefault("history", []).append({"gen": gen, "gate_score": score, "promoted": promoted,
                                                 **{k: float(v) for k, v in stats.items()}})
         _write_json(state_f, state)
-        print(f"gen {gen} stats: " + ", ".join(f"{k}={v:g}" for k, v in stats.items()), flush=True)
+        logger.info("gen %d stats: %s", gen, ", ".join(f"{k}={v:g}" for k, v in stats.items()))
 
     log.summary("self-play loop complete", [
         ("generations", f"{state['gen']} total, {state['promotions']} promoted"),
@@ -410,7 +413,7 @@ def _calibrate_resign(state: dict[str, Any], stats: dict[str, float], resign_q: 
     would, false = stats.get("would_resign", 0), stats.get("false_resign", 0)
     if would >= 20 and false / would > 0.05:
         state["resign_q"] = max(-1.0, resign_q - 0.02)  # -1 disables resignation (q >= -1)
-        print(f"resign: {false:g}/{would:g} false -> threshold {state['resign_q']:.2f}", flush=True)
+        logger.info("resign: %g/%g false -> threshold %.2f", false, would, state["resign_q"])
 
 
 def _ckpt_step(path: Path) -> int:
@@ -493,6 +496,7 @@ def main() -> None:
     loop.add_argument("--gate-games", type=int, default=100, help="0 skips the gate (always promote)")
     loop.add_argument("--gate-playouts", type=int, default=200)
     for p in (gen, loop):
+        log.add_args(p)
         # 8 overlaps the CPU tree search of some workers with GPU batches of others:
         # 5.35k playouts/s vs 4.7k at 4 (RTX 5070, ~5.2k evals/s raw), 4.7 GB VRAM
         p.add_argument("--workers", type=int, default=8, help="processes (each holds a GPU copy)")
@@ -509,6 +513,7 @@ def main() -> None:
                        help="serve a live view of the self-play boards (default port 8001)")
         p.add_argument("--watch-host", default="127.0.0.1")
     args = ap.parse_args()
+    log.setup(args.log_file)
     if args.cmd == "generate":
         live = _start_watch(args, Path(args.out).parent)
         if live:

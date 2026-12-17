@@ -27,7 +27,6 @@ import chess
 import numpy as np
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
-from tqdm import tqdm
 
 from . import log
 from .encode import POLICY_SIZE, encode, legal_padded, move_index
@@ -154,8 +153,7 @@ def prep(src: str, out_dir: str, max_positions: int, shard_size: int, min_depth:
             n_shards += 1
             n_buf = 0
 
-    bar = tqdm(total=max_positions, unit="pos", unit_scale=True, dynamic_ncols=True, smoothing=0.05)
-    with _open_text(src) as f, bar:
+    with _open_text(src) as f, log.Bar("prep", max_positions, "pos") as bar:
         for line in f:
             if sample < 1.0 and rng.random() >= sample:
                 continue
@@ -169,12 +167,14 @@ def prep(src: str, out_dir: str, max_positions: int, shard_size: int, min_depth:
             buf[n_buf] = rec
             n_buf += 1
             n_total += 1
-            bar.update()
+            if not n_total & 0xFFF:  # rich updates cost more than a parsed line, so batch them
+                bar.set(n_total)
             if n_buf == shard_size:
                 flush()
-                bar.set_postfix(shards=n_shards, skipped=n_skipped)
+                bar.info(f"shards {n_shards}, skipped {n_skipped}")
             if n_total >= max_positions:
                 break
+        bar.set(n_total)
     flush()
     meta = {"positions": n_total, "shards": n_shards, "skipped": n_skipped, "min_depth": min_depth,
             "sample": sample, "source": src}
@@ -430,7 +430,9 @@ def main() -> None:
     ap.add_argument("--sample", type=float, default=0.5,
                     help="keep each line with this probability (0.5 keeps ~190M of the ~420M dump)")
     ap.add_argument("--seed", type=int, default=0)
+    log.add_args(ap)
     args = ap.parse_args()
+    log.setup(args.log_file)
     prep(args.src, args.out, args.max_positions, args.shard_size, args.min_depth, args.sample, args.seed)
 
 

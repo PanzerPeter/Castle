@@ -23,7 +23,6 @@ import torch.nn.functional as F
 from torch import Tensor
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
-from tqdm import tqdm
 
 from .data import LabelConfig, SelfPlayStream, SupervisedStream, list_shards
 from . import log
@@ -165,7 +164,11 @@ def evaluate(model: ChessNet, loader: DataLoader[Any], device: torch.device, w: 
     return {f"val_{k}": v.item() / max(n, 1) for k, v in sums.items()}
 
 
+logger = log.get(__name__)
+
+
 def train(args: argparse.Namespace) -> Path:
+    log.setup(args.log_file)
     # Read at the first CUDA allocation. Without it the caching allocator fragments
     # (~0.9 GB reserved but unusable) and the first backward can OOM near 12 GB.
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -191,16 +194,15 @@ def train(args: argparse.Namespace) -> Path:
             keys = tuple(k for k in keys if k != "steps")  # flat schedule: extending the run is expected
         for k in keys:
             if k in saved_args and saved_args[k] != getattr(args, k):
-                print(f"warning: --{k.replace('_', '-')} is {getattr(args, k)} but the run used {saved_args[k]}")
+                logger.warning("--%s is %s but the run used %s", k.replace("_", "-"), getattr(args, k), saved_args[k])
     else:
         model = build_model(args)
         if args.init:
             ck = torch.load(args.init, map_location="cpu", weights_only=False)
             missing, unexpected = model.load_state_dict(ck["model"], strict=False)
-            print(f"init from {args.init}: {len(missing)} missing, {len(unexpected)} unexpected keys")
+            logger.info("init from %s: %d missing, %d unexpected keys", args.init, len(missing), len(unexpected))
     model.to(device).train()
     model.trunk.grad_ckpt = args.grad_ckpt
-    log.quiet()
     n_params = count_params(model)
 
     muon_p, decay_p, no_decay_p = param_groups(model)
@@ -230,7 +232,7 @@ def train(args: argparse.Namespace) -> Path:
         shards = list_shards(args.data)
         train_shards, val_shards = (shards[:-1], shards[-1:]) if len(shards) > 1 else (shards, shards)
         if len(shards) == 1:
-            print("warning: only one shard, validation overlaps training data")
+            logger.warning("only one shard, validation overlaps training data")
         sup_iter = iter(_loader(SupervisedStream(train_shards, args.batch, lc), args.workers, pin))
         val_loader = _loader(
             SupervisedStream(val_shards, args.batch, lc, sequential=True, limit=args.val_positions),
@@ -259,27 +261,23 @@ def train(args: argparse.Namespace) -> Path:
     last_val: dict[str, float] = {}
     saved: list[Path] = []
     final = out_dir / "latest.pt"
-    bar = tqdm(total=args.steps, initial=step, unit="step", dynamic_ncols=True, smoothing=0.05,
-               bar_format="{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}]{postfix}")
     try:
-        _loop(args, model, fwd, loss_fn, optimizers, weights, device, sup_iter, sp_iter, val_loader, log_f, tb, bar,
-              final, saved, start_step, last_train, last_val)
+        with log.Bar("train", args.steps, "step", step) as bar:
+            _loop(args, model, fwd, loss_fn, optimizers, weights, device, sup_iter, sp_iter, val_loader, log_f, tb,
+                  bar, final, saved, start_step, last_train, last_val)
     except KeyboardInterrupt:
-        bar.close()
         log_f.close()
         tb.close()
         if not saved and not args.resume:
             metrics_path.unlink(missing_ok=True)
             if not any(out_dir.iterdir()):
                 out_dir.rmdir()
-            print("\ninterrupted before the first checkpoint: partial run deleted")
+            logger.info("interrupted before the first checkpoint: partial run deleted")
         else:
-            print(f"\ninterrupted: kept {saved[-1] if saved else final}. Continue with:\n"
-                  f"  castle-train --resume {final} --out {out_dir} "
-                  + (f"--data {args.data} " if args.data else "") + f"--steps {args.steps}"
-                  + (" --compile" if args.compile else ""))
+            logger.info("interrupted: kept %s. Continue with:\n  castle-train --resume %s --out %s %s--steps %d%s",
+                        saved[-1] if saved else final, final, out_dir, f"--data {args.data} " if args.data else "",
+                        args.steps, " --compile" if args.compile else "")
         raise SystemExit(130)
-    bar.close()
     log_f.close()
     tb.close()
     elapsed = time.time() - t_start
@@ -303,7 +301,7 @@ def _loop(args: argparse.Namespace, model: ChessNet, fwd: Any, loss_fn: Any, opt
           weights: LossWeights,
           device: torch.device, sup_iter: Iterator[dict[str, Tensor]] | None,
           sp_iter: Iterator[dict[str, Tensor]] | None, val_loader: Any, log_f: Any, tb: SummaryWriter,
-          bar: Any, final: Path,
+          bar: log.Bar, final: Path,
           saved: list[Path], step: int, last_train: dict[str, float], last_val: dict[str, float]) -> None:
     t_last, n_last = time.time(), 0
     acc: dict[str, Tensor] = {}
@@ -336,7 +334,7 @@ def _loop(args: argparse.Namespace, model: ChessNet, fwd: Any, loss_fn: Any, opt
         step += 1
         n_last += len(b["sq"])
         n_seen += len(b["sq"])
-        bar.update(1)
+        bar.advance()
         logs["grad_norm"] = gnorm.detach()
         for k, v in logs.items():
             acc[k] = acc[k] + v if k in acc else v
@@ -350,8 +348,7 @@ def _loop(args: argparse.Namespace, model: ChessNet, fwd: Any, loss_fn: Any, opt
             if not math.isfinite(rec["loss"]):
                 raise FloatingPointError(f"non-finite loss by step {step}: {rec}")
             rec.update(step=step, lr=args.lr * mult, pos_per_s=n_last / dt)
-            bar.set_postfix_str(f"loss {rec['loss']:.3f} top1 {rec['policy_top1']:.3f} "
-                                f"{rec['pos_per_s']:,.0f} pos/s", refresh=True)
+            bar.info(f"loss {rec['loss']:.3f} top1 {rec['policy_top1']:.3f} {rec['pos_per_s']:,.0f} pos/s")
             last_train.update(rec)
             log_f.write(json.dumps(rec) + "\n")
             log_f.flush()
@@ -364,8 +361,8 @@ def _loop(args: argparse.Namespace, model: ChessNet, fwd: Any, loss_fn: Any, opt
             rec = evaluate(model, val_loader, device, weights)
             rec["step"] = step
             last_val.update(rec)
-            bar.write("eval  step %d  " % step + " ".join(f"{k[4:]}={v:.4g}" for k, v in rec.items()
-                                                          if k.startswith("val_")))
+            logger.info("eval  step %d  %s", step,
+                        " ".join(f"{k[4:]}={v:.4g}" for k, v in rec.items() if k.startswith("val_")))
             log_f.write(json.dumps(rec) + "\n")
             log_f.flush()
             for k, v in rec.items():
@@ -378,7 +375,7 @@ def _loop(args: argparse.Namespace, model: ChessNet, fwd: Any, loss_fn: Any, opt
                             args=vars(args))
             save_checkpoint(final.parent / f"model_{step:07d}.pt", model, step=step)
             saved.append(final)
-            bar.write(f"saved {final} (step {step:,})")
+            logger.info("saved %s (step %s)", final, f"{step:,}")
         last_train["_seen"] = n_seen
         last_train["_step"] = step
 
@@ -436,6 +433,7 @@ def parser() -> argparse.ArgumentParser:
     for f in fields(LossWeights):
         ap.add_argument(f"--w-{f.name.replace('_', '-')}", dest=f"w_{f.name}", type=float, default=f.default)
     add_model_args(ap)
+    log.add_args(ap)
     return ap
 
 

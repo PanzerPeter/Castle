@@ -22,6 +22,8 @@ import numpy as np
 from . import log
 from .search import Budget, MAX_PLAYOUTS, MIN_PLAYOUTS
 
+logger = log.get(__name__)
+
 # Balanced openings (UCI). Every opening is played twice with colours swapped.
 OPENINGS = [
     "e2e4 e7e5 g1f3 b8c6 f1b5",
@@ -350,6 +352,7 @@ def main() -> None:
     sweep.add_argument("--baseline", type=float, default=1.0)
     sweep.add_argument("--concurrent", type=int, default=16, help="games per worker played at once")
     for p in (lad, arena, sweep):
+        log.add_args(p)
         p.add_argument("--playouts", type=int, default=400, help="playouts per move (the base when --adaptive)")
         p.add_argument("--adaptive", action="store_true",
                        help="adaptive search: early stop from --min-playouts, extensions up to --max-playouts")
@@ -363,7 +366,7 @@ def main() -> None:
 
     pgns: list[str] = []
     t0 = time.time()
-    log.quiet()
+    log.setup(args.log_file)
     log.header(f"castle-match {args.cmd}", [(k, v) for k, v in vars(args).items() if v is not None])
     summ: list[tuple[str, object]] = []
     budget = _budget(args.playouts, args)
@@ -378,9 +381,9 @@ def main() -> None:
                 raise SystemExit(f"engine not found: {path}")
         cores, busy = physical_cores(), args.workers * args.concurrent + args.workers
         if busy > cores:
-            print(f"warning: {args.workers * args.concurrent} engines + {args.workers} workers on {cores} "
-                  "physical cores; the engines get less CPU per movetime and the Elo reads high. "
-                  "Compare the engine kn/s below with a solo run.", flush=True)
+            logger.warning("%d engines + %d workers on %d physical cores; the engines get less CPU per "
+                           "movetime and the Elo reads high. Compare the engine kn/s below with a solo run.",
+                           args.workers * args.concurrent, args.workers, cores)
         for label, path, elo, full in opps:
             spec = MatchSpec(args.ckpt, budget, a_policy_temp=args.policy_temp, b_elo=elo, stockfish=path,
                              b_full=full, sf_movetime=args.movetime, device=args.device,
@@ -391,7 +394,7 @@ def main() -> None:
             d, ci = elo_diff(s / len(res.games), len(res.games))
             line = (f"{s}/{len(res.games)} ({100 * s / len(res.games):.1f} %) -> {elo + d:.0f} +/- {ci:.0f}, "
                     f"playouts/move {res.mean_playouts(True):.0f}, engine {res.engine_nps() / 1e3:.0f} kn/s")
-            print(f"vs {label}: {line}", flush=True)
+            logger.info("vs %s: %s", label, line)
             summ.append((f"vs {label}", line))
             levels.append((float(elo), s, len(res.games)))
         e, lo, hi = elo_mle(levels)
@@ -412,7 +415,7 @@ def main() -> None:
             res = run_match(spec, args.games, args.workers, desc=f"temp {temp:g} vs {args.baseline:g}")
             pgns += [g for _, g in res.games]
             label, line = _report(res, f"temp {temp:g} vs {args.baseline:g}")
-            print(f"{label}: {line}", flush=True)
+            logger.info("%s: %s", label, line)
             summ.append((label, line))
             d, ci = elo_diff(res.score(), len(res.games))
             if d - ci > best[0]:  # only a significant gain beats the baseline

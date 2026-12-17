@@ -130,7 +130,7 @@ uv run castle-train --out checkpoints/v2/sup12 --layers 12 --steps 100000
 
 Training uses Muon on the transformer matrices and AdamW elsewhere, bf16 autocast, and a warmup-stable-decay schedule. Activation checkpointing is on by default (`--no-grad-ckpt` turns it off): batch 512 needs it to fit in 12 GB (4.8 GB peak with it, out of memory without). torch.compile roughly doubles activation memory compared with eager, so a compiled batch of 1024 would need about 15 GB. The default batch of 1024 therefore runs as two accumulated micro-batches of 512 (`--accum 2`).
 
-Metrics go to stdout and to `<out>/metrics.jsonl`. Checkpoints:
+Metrics go to the console and to `<out>/metrics.jsonl`. Every command also takes `--log-file PATH`, which appends the timestamped log (without the progress bars) to a file. Checkpoints:
 - `latest.pt`: model plus optimizer, for `--resume`
 - `model_<step>.pt`: model only
 

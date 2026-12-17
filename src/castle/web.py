@@ -17,6 +17,9 @@ from typing import Any
 import chess
 from flask import Flask, jsonify, render_template, request
 
+from . import log
+
+logger = log.get(__name__)
 
 _HEAD = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
@@ -286,7 +289,7 @@ def serve_watch(live: Path, host: str, port: int) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"live self-play view: http://{host}:{server.server_address[1]}", flush=True)
+    logger.info("live self-play view: http://%s:%d", host, server.server_address[1])
     return server
 
 
@@ -297,13 +300,15 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-playouts", type=int, default=20000)
+    log.add_args(ap)
     args = ap.parse_args()
+    log.setup(args.log_file)
     if args.device is None:
         import torch
         args.device = "cuda" if torch.cuda.is_available() else "cpu"
     service = EngineService(args.ckpt, args.device, args.max_playouts)
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
-    print(f"open http://{args.host}:{args.port}")
+    logger.info("open http://%s:%d", args.host, args.port)
     make_app(service).run(args.host, args.port, threaded=True)
 
 

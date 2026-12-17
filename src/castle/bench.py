@@ -24,6 +24,7 @@ def _inputs(B: int, device: str) -> tuple[torch.Tensor, torch.Tensor]:
     return sq, glob
 
 
+logger = log.get(__name__)
 RESULTS: list[tuple[str, object]] = []
 
 
@@ -52,7 +53,7 @@ def bench_train(model: ChessNet, B: int, steps: int, compile: bool, device: str)
     dt = (time.time() - t0) / steps
     RESULTS.append((f"train B={B}", f"{B / dt:,.0f} pos/s, {dt * 1000:.0f} ms/step, "
                     f"peak {torch.cuda.max_memory_allocated() / 1e9:.2f} GB"))
-    print(*RESULTS[-1])
+    logger.info("%s: %s", *RESULTS[-1])
 
 
 @torch.inference_mode()
@@ -71,7 +72,7 @@ def bench_infer(model: ChessNet, compile: bool, device: str) -> None:
         torch.cuda.synchronize()
         dt = (time.time() - t0) / n
         RESULTS.append((f"infer B={B}", f"{B / dt:,.0f} pos/s, {dt * 1000:.2f} ms/batch"))
-        print(*RESULTS[-1])
+        logger.info("%s: %s", *RESULTS[-1])
 
 
 def main() -> None:
@@ -82,11 +83,12 @@ def main() -> None:
     ap.add_argument("--grad-ckpt", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--device", default="cuda")
     add_model_args(ap)
+    log.add_args(ap)
     args = ap.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = True
     model = build_model(args)
     model.trunk.grad_ckpt = args.grad_ckpt
-    log.quiet()
+    log.setup(args.log_file)
     log.header("castle-bench", [
         ("model", f"{count_params(model) / 1e6:.1f}M params, residual={args.residual}, block={args.attnres_block}"),
         ("compile", args.compile), ("grad_ckpt", args.grad_ckpt), ("batch", args.batch)])
