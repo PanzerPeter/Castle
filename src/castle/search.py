@@ -3,7 +3,7 @@
 The tree, move generation and feature encoding live in the Rust core
 (`castle._core`, rust/src/). This module drives it: each step gathers up to
 `leaves_per_step` leaves from every tree into one batch, the network evaluates
-the batch on the GPU or TPU, and the results are applied back to the trees.
+the batch on the GPU, and the results are applied back to the trees.
 
 How long each tree searches is set by a `Budget`: a fixed playout count, a
 fixed time, or an adaptive range (floor, base, cap) in which the search stops
@@ -24,7 +24,7 @@ import torch
 
 from . import _core
 from .encode import MAX_LEGAL
-from .model import ChessNet, get_device
+from .model import ChessNet
 
 
 @dataclass
@@ -267,14 +267,14 @@ class Evaluator:
 
     def __init__(self, model: ChessNet, device: str | torch.device = "cuda", bf16: bool = True,
                  compile: bool | None = None, cache_size: int = 0) -> None:
-        """Moves `model` to `device` and, on CUDA or TPU with bf16, converts it in place.
+        """Moves `model` to `device` and, on CUDA with bf16, converts it in place.
 
         compile: torch.compile with CUDA graphs. Defaults to $CASTLE_COMPILE=1.
         The first call per bucket is slow (compilation).
         cache_size: positions whose outputs are kept (LRU), 0 for none.
         """
-        self.device = get_device(str(device))
-        self.dtype = torch.bfloat16 if bf16 and self.device.type in ("cuda", "tpu") else torch.float32
+        self.device = torch.device(device)
+        self.dtype = torch.bfloat16 if bf16 and self.device.type == "cuda" else torch.float32
         self.model = model.to(self.device, self.dtype).eval()
         self.has_plan = model.plan is not None
         if compile is None:
@@ -282,10 +282,10 @@ class Evaluator:
         self.compiled = bool(compile) and self.device.type == "cuda"
         self._infer = (torch.compile(self.model.infer, mode="reduce-overhead", dynamic=False)
                        if self.compiled else self.model.infer)
-        # Few fixed shapes: CUDA graphs capture one graph per shape, and the TPU
-        # compiles one program per shape. Batches are padded to BUCKETS and the
-        # legal width to MAX_LEGAL; padding rows are dropped on the host.
-        self.static = self.compiled or self.device.type == "tpu"
+        # Few fixed shapes: CUDA graphs capture one graph per shape. Batches are
+        # padded to BUCKETS and the legal width to MAX_LEGAL; padding rows are
+        # dropped on the host.
+        self.static = self.compiled
         self.cache_size = cache_size
         self.cache: OrderedDict[int, tuple[np.ndarray, np.ndarray, float]] = OrderedDict()
 
@@ -471,7 +471,7 @@ def run(trees: Sequence[MCTS], evaluator: EvalFn, budgets: Budget | Sequence[Bud
 
     pipeline: search the trees in two alternating halves, so one half's batch is on
     the device while the CPU expands the other half and gathers its next leaves.
-    For one-process devices (a TPU) where nothing else overlaps the two.
+    For a single worker process, where nothing else overlaps the two.
     """
     per_tree = [budgets] * len(trees) if isinstance(budgets, Budget) else list(budgets)
     now = time.monotonic()

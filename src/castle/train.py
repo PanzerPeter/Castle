@@ -28,7 +28,7 @@ from tqdm import tqdm
 from .data import LabelConfig, SelfPlayStream, SupervisedStream, list_shards
 from . import log
 from .encode import POLICY_SIZE
-from .model import (CKPT_DIR, ChessNet, ModelConfig, count_params, get_device, load_checkpoint, param_groups,
+from .model import (CKPT_DIR, ChessNet, ModelConfig, count_params, load_checkpoint, param_groups,
                     save_checkpoint)
 
 
@@ -132,7 +132,7 @@ def _loader(ds: Any, workers: int, pin: bool) -> DataLoader[Any]:
 
 
 def _autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
-    """bf16 autocast where the backend supports it (CUDA, TPU, CPU), else fp32."""
+    """bf16 autocast where the backend supports it (CUDA, CPU), else fp32."""
     if torch.amp.autocast_mode.is_autocast_available(device.type):
         return torch.autocast(device.type, torch.bfloat16)
     return contextlib.nullcontext()
@@ -173,7 +173,7 @@ def train(args: argparse.Namespace) -> Path:
         raise SystemExit(f"--batch {args.batch} must split into --accum {args.accum} equal micro-batches")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    device = get_device(args.device)
+    device = torch.device(args.device)
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     weights = LossWeights(**{f.name: getattr(args, f"w_{f.name}") for f in fields(LossWeights)})
@@ -411,7 +411,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", default=f"{CKPT_DIR}/sup")
     ap.add_argument("--resume", help="continue a run (model + optimizer + step)")
     ap.add_argument("--init", help="start from these weights (new optimizer, non-strict)")
-    ap.add_argument("--device", default="cuda", help="cuda, cpu or tpu (TorchTPU)")
+    ap.add_argument("--device", default="cuda", help="cuda or cpu")
     ap.add_argument("--steps", type=int, default=150_000)
     ap.add_argument("--batch", type=int, default=1024)
     ap.add_argument("--accum", type=int, default=2,

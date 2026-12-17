@@ -51,7 +51,7 @@ class SelfPlayConfig:
     dirichlet_eps: float = 0.25
     leaves_per_step: int = 2
     chunk_games: int = 32
-    pipeline: bool = False  # overlap CPU tree work with device batches in one process (TPU)
+    pipeline: bool = False  # overlap CPU tree work with device batches in one process
     openings: list[str] = field(default_factory=list)  # optional FENs or UCI lines to start from
 
 
@@ -272,7 +272,6 @@ def _gen_worker(job: tuple[str, str, int, dict[str, Any], int, str, str, str | N
 
 def generate_parallel(ckpt: str, out_dir: str, n_games: int, workers: int, cfg: SelfPlayConfig,
                       tag: str, device: str = "cuda", live_dir: Path | None = None) -> dict[str, float]:
-    log.check_workers(device, workers)
     per = [n_games // workers + (1 if i < n_games % workers else 0) for i in range(workers)]
     seed0 = int(time.time())
     if live_dir:
@@ -503,7 +502,7 @@ def main() -> None:
         p.add_argument("--p-full", type=float, default=0.25)
         p.add_argument("--max-plies", type=int, default=400)
         p.add_argument("--openings", help="file with one FEN or UCI move line per row")
-        p.add_argument("--device", default="cuda", help="cuda, cpu or tpu (TorchTPU, one worker)")
+        p.add_argument("--device", default="cuda", help="cuda or cpu")
         p.add_argument("--pipeline", action="store_true",
                        help="search games in two halves so the device and the CPU overlap (use with --workers 1)")
         p.add_argument("--watch", type=int, nargs="?", const=8001, metavar="PORT",

@@ -48,12 +48,6 @@ def pool_map(fn: Callable[[Any], Any], jobs: list[Any], total: int, desc: str, u
                 return res.get()
 
 
-def check_workers(device: str, workers: int) -> None:
-    """A TPU chip is owned by one process: batch more games in it instead."""
-    if device.startswith("tpu") and workers > 1:
-        raise SystemExit(f"--device {device} serves one process: use --workers 1 and raise --concurrent")
-
-
 def quiet() -> None:
     """Silence known harmless torch/inductor warnings."""
     # (?s): the inductor message starts with a newline, which "." skips by default

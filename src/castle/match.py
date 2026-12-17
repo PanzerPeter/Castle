@@ -264,7 +264,6 @@ def physical_cores() -> int:
 
 
 def run_match(base: MatchSpec, n_games: int, workers: int, seed: int = 0, desc: str = "match") -> MatchResult:
-    log.check_workers(base.device, workers)
     rng = random.Random(seed)
     openings = OPENINGS[:]
     rng.shuffle(openings)

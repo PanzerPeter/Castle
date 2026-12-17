@@ -178,7 +178,7 @@ def test_static_padding_gives_the_same_outputs():
     run(trees, ev, Budget.fixed(5))
     batch = _core.gather([t.tree for t in trees])
     want = ev(*batch)
-    ev.static = True  # the TPU / CUDA-graph path: bucketed batch, MAX_LEGAL width
+    ev.static = True  # the CUDA-graph path: bucketed batch, MAX_LEGAL width
     got = ev(*batch)
     for a, b in zip(want, got):
         assert a.shape == b.shape and np.allclose(a, b, atol=1e-5)

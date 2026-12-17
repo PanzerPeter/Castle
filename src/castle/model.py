@@ -18,7 +18,6 @@ threat map, and an optional VQ plan codebook (rotation trick, arXiv 2410.06424).
 
 from __future__ import annotations
 
-import contextlib
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -603,14 +602,6 @@ def count_params(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters())
 
 
-def get_device(name: str) -> torch.device:
-    """Device for a CLI name: "cuda", "cpu", or "tpu" (Cloud TPU through TorchTPU)."""
-    if name.startswith("tpu"):
-        with contextlib.suppress(ImportError):
-            import torch_tpu  # noqa: F401  # registers "tpu" when torch did not autoload it
-    return torch.device(name)
-
-
 def _to_cpu(x: Any) -> Any:
     if isinstance(x, Tensor):
         return x.detach().cpu()
@@ -622,7 +613,7 @@ def _to_cpu(x: Any) -> Any:
 
 
 def save_checkpoint(path: str | Path, model: ChessNet, **extra: Any) -> None:
-    """Tensors are saved on the CPU, so a checkpoint from a TPU loads on a GPU box and back."""
+    """Tensors are saved on the CPU, so a checkpoint loads on any device."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     state = {k.removeprefix("_orig_mod."): v for k, v in model.state_dict().items()}

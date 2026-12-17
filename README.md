@@ -204,14 +204,6 @@ You can stop it with Ctrl+C at any point. Self-play chunks, `train/latest.pt`, `
 
 Add `--watch` (or `--watch 9000`) to `loop` or `generate` to serve a live view of every self-play board at http://127.0.0.1:8001. Boards are grouped by worker and update about 4 times a second. Use `--watch-host 0.0.0.0` to view it from another machine.
 
-### Cloud TPU (Colab v5e-1)
-
-`--device tpu` runs every phase on a Cloud TPU through [TorchTPU](https://github.com/google-pytorch/torch_tpu), the native PyTorch backend that replaced PyTorch/XLA. The commands are at the end of [COMMANDS.md](COMMANDS.md). What changes against the GPU setup:
-- One process owns the chip, so self-play and gating need `--workers 1`. Batch more games in that process instead (`--concurrent 512`), and add `--pipeline`: the games are searched in two halves, so the TPU evaluates one half while the CPU expands the other.
-- The TPU compiles one program per input shape. Search batches are padded to power-of-two sizes and the legal-move width to 256, so only about ten shapes get compiled. Each takes a few minutes the first time it appears.
-- `--no-compile` for training. TorchTPU fuses ops in eager mode with `TORCH_TPU_DEFER_AND_FUSE=1`.
-- Checkpoints are saved with CPU tensors, so `best.pt` from Colab loads on the GPU box and back.
-
 ## Playing
 
 ```bash
