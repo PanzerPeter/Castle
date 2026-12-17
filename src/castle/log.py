@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import logging
 import multiprocessing as mp
+import signal
 import time
 import warnings
 from collections.abc import Callable, Sequence
@@ -133,6 +134,7 @@ class Bar:
 
 def _init_progress(arr: Any) -> None:
     global _progress
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C is handled by the parent, which terminates the pool
     _progress = arr
 
 

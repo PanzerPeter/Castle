@@ -426,7 +426,10 @@ class MCTS:
         N, W = self.tree.edges()
         if temperature <= 0:
             return _most_visited(N, W)
-        p = N ** (1 / temperature)
+        top = N.max()
+        if top <= 0:  # no visits (zero-sim search): fall back to uniform
+            return int(np.random.randint(len(N)))
+        p = (N / top) ** (1 / temperature)  # scaled so small temperatures cannot overflow
         return int(np.random.choice(len(N), p=p / p.sum()))
 
     def best_move(self, temperature: float = 0.0) -> chess.Move:

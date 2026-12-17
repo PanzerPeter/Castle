@@ -461,6 +461,14 @@ def _sp_config(args: argparse.Namespace) -> SelfPlayConfig:
 
 
 def main() -> None:
+    try:
+        _main()
+    except KeyboardInterrupt:
+        logger.warning("interrupted")
+        raise SystemExit(130) from None
+
+
+def _main() -> None:
     ap = argparse.ArgumentParser(description="Self-play generation and RL loop.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     gen = sub.add_parser("generate", help="play self-play games with one checkpoint")
