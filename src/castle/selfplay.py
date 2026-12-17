@@ -51,6 +51,7 @@ class SelfPlayConfig:
     max_plies: int = 400
     dirichlet_alpha: float = 0.3
     dirichlet_eps: float = 0.25
+    policy_temp: float = 1.0  # softmax temperature on the priors (castle-match sweep recommends one)
     leaves_per_step: int = 2
     chunk_games: int = 32
     pipeline: bool = False  # overlap CPU tree work with device batches in one process
@@ -158,8 +159,8 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
     model, _ = load_checkpoint(ckpt, "cpu")
     ev = Evaluator(model, device)
     full_cfg = SearchConfig(dirichlet_alpha=cfg.dirichlet_alpha, dirichlet_eps=cfg.dirichlet_eps,
-                            leaves_per_step=cfg.leaves_per_step)
-    fast_cfg = SearchConfig(leaves_per_step=cfg.leaves_per_step)
+                            leaves_per_step=cfg.leaves_per_step, policy_temp=cfg.policy_temp)
+    fast_cfg = SearchConfig(leaves_per_step=cfg.leaves_per_step, policy_temp=cfg.policy_temp)
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -222,9 +223,12 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
                 ply = board.ply()
                 temp = cfg.temperature if ply < cfg.temp_plies else 0.0
                 t.advance(t.best_move(temp))
-                if t.board.is_game_over(claim_draw=True):
-                    res = t.board.result(claim_draw=True)
-                    g.result = {"1-0": 1.0, "0-1": 0.0}.get(res, 0.5)
+                # Draw on an actual threefold or 50-move count. claim_draw=True would also
+                # end the game when a draw could be claimed by a move not yet played.
+                b = t.board
+                end = b.outcome()
+                if end is not None or b.is_repetition(3) or b.halfmove_clock >= 100:
+                    g.result = 0.5 if end is None or end.winner is None else float(end.winner)
                 elif t.board.ply() >= cfg.max_plies:
                     g.result = 0.5
                     g.adjudicated = True
@@ -378,13 +382,17 @@ def rl_loop(args: argparse.Namespace) -> None:
             promoted = elo + hw >= 0
             logger.info("gate: candidate scored %.1f %% (Elo %+.0f +/- %.0f) -> %s", 100 * score, elo, hw,
                         "PROMOTED" if promoted else "kept best (significantly worse)")
+        if not promoted:
+            _reset_weights(candidate, best)
         if promoted:
             shutil.copy(candidate, work / f"best_g{gen:04d}.pt")
             shutil.copy(candidate, best.with_suffix(".tmp"))
             best.with_suffix(".tmp").replace(best)  # atomic: Ctrl+C never leaves a half-written best.pt
             state["promotions"] += 1
+        anchor_score = _anchor(args, best, gen)
         state["gen"] = gen + 1
         state.setdefault("history", []).append({"gen": gen, "gate_score": score, "promoted": promoted,
+                                                "anchor_score": anchor_score,
                                                 **{k: float(v) for k, v in stats.items()}})
         _write_json(state_f, state)
         logger.info("gen %d stats: %s", gen, ", ".join(f"{k}={v:g}" for k, v in stats.items()))
@@ -396,6 +404,40 @@ def rl_loop(args: argparse.Namespace) -> None:
           for h in state["history"][-10:]],
         ("best model", best), ("state", state_f)])
     phase("finished", state["gen"])
+
+
+def _anchor(args: argparse.Namespace, best: Path, gen: int) -> float | None:
+    """Every --anchor-every generations, match best.pt against --init: the gate only compares
+    neighbours and cannot resolve small per-generation changes, so drift shows up here."""
+    if not args.anchor_every or not args.gate_games or gen % args.anchor_every:
+        return None
+    from .match import MatchSpec, elo_diff, run_match
+    from .search import Budget
+
+    b = Budget.fixed(args.gate_playouts)
+    spec = MatchSpec(str(best), b, b_ckpt=str(args.init), b_budget=b, device=args.device,
+                     concurrent=math.ceil(args.gate_games / args.workers))
+    score = run_match(spec, args.gate_games, args.workers, seed=10**6 + gen, desc=f"anchor g{gen:04d}").score()
+    elo, hw = elo_diff(score, args.gate_games)
+    logger.info("anchor: best vs init %.1f %% (Elo %+.0f +/- %.0f)", 100 * score, elo, hw)
+    return score
+
+
+def _reset_weights(latest: Path, best: Path) -> None:
+    """Put best.pt's weights into the training checkpoint after a rejected gate.
+
+    Otherwise the next generation resumes from the rejected weights, so a regression stays
+    in the training lineage while only self-play reverts. Step and optimizer state are kept
+    (momentum is stale but small at RL learning rates; a fresh optimizer would re-warm).
+    """
+    import torch
+
+    ck = torch.load(latest, map_location="cpu", weights_only=False)
+    ck["model"] = torch.load(best, map_location="cpu", weights_only=False)["model"]
+    tmp = latest.with_suffix(".tmp")
+    torch.save(ck, tmp)
+    tmp.replace(latest)
+    logger.info("gate rejected: training resumes from best.pt's weights")
 
 
 def _mix_at(args: argparse.Namespace, gen: int) -> float:
@@ -457,7 +499,8 @@ def _sp_config(args: argparse.Namespace) -> SelfPlayConfig:
         openings = [ln.strip() for ln in Path(args.openings).read_text().splitlines() if ln.strip()]
     return SelfPlayConfig(concurrent=args.concurrent, playouts_full=args.playouts,
                           playouts_fast=args.playouts_fast, p_full=args.p_full,
-                          max_plies=args.max_plies, openings=openings, pipeline=args.pipeline)
+                          max_plies=args.max_plies, openings=openings, pipeline=args.pipeline,
+                          policy_temp=args.policy_temp)
 
 
 def main() -> None:
@@ -503,6 +546,8 @@ def _main() -> None:
                       help="torch.compile the training phase (2.9x faster steps, about a minute to compile)")
     loop.add_argument("--gate-games", type=int, default=100, help="0 skips the gate (always promote)")
     loop.add_argument("--gate-playouts", type=int, default=200)
+    loop.add_argument("--anchor-every", type=int, default=5,
+                      help="match best.pt against --init every N generations (0 = never)")
     for p in (gen, loop):
         log.add_args(p)
         # 8 overlaps the CPU tree search of some workers with GPU batches of others:
@@ -513,6 +558,8 @@ def _main() -> None:
         p.add_argument("--playouts-fast", type=int, default=100)
         p.add_argument("--p-full", type=float, default=0.25)
         p.add_argument("--max-plies", type=int, default=400)
+        p.add_argument("--policy-temp", type=float, default=1.0,
+                       help="search policy temperature (use castle-match sweep's recommendation)")
         p.add_argument("--openings", help="file with one FEN or UCI move line per row")
         p.add_argument("--device", default="cuda", help="cuda or cpu")
         p.add_argument("--pipeline", action="store_true",

@@ -31,3 +31,17 @@ def test_resign_calibration_tightens_only_on_evidence():
     assert abs(state["resign_q"] + 0.97) < 1e-9
     _calibrate_resign(state, {"would_resign": 40, "false_resign": 4}, -0.99)
     assert state["resign_q"] == -1.0
+
+
+def test_rejected_gate_resets_training_weights_but_keeps_step(tmp_path):
+    import torch
+
+    from castle.selfplay import _reset_weights
+
+    latest, best = tmp_path / "latest.pt", tmp_path / "best.pt"
+    torch.save({"model": {"w": torch.ones(2)}, "step": 7, "optim": ["state"]}, latest)
+    torch.save({"model": {"w": torch.zeros(2)}, "step": 3}, best)
+    _reset_weights(latest, best)
+    ck = torch.load(latest, weights_only=False)
+    assert torch.equal(ck["model"]["w"], torch.zeros(2))
+    assert ck["step"] == 7 and ck["optim"] == ["state"]
