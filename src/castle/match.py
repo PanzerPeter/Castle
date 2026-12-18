@@ -284,11 +284,17 @@ def run_match(base: MatchSpec, n_games: int, workers: int, seed: int = 0, desc: 
 # ------------------------------------------------------------- Elo
 
 
-def elo_diff(score: float, n: int) -> tuple[float, float]:
-    """Elo difference for a mean score, with a 95 % half-width (normal approx)."""
+def elo_diff(scores: list[float]) -> tuple[float, float]:
+    """Elo difference for per-game scores (1, 0.5, 0), with a 95 % half-width (normal approx).
+
+    The variance comes from the games, not p(1 - p): that treats every game as decisive, and
+    at the ~50 % draw rate of self-play gates it overstates the interval by about 1.4x.
+    """
+    n = max(len(scores), 1)
+    score = sum(scores) / n
     p = min(max(score, 1e-3), 1 - 1e-3)
     diff = -400 * math.log10(1 / p - 1)
-    se = math.sqrt(p * (1 - p) / max(n, 1))
+    se = math.sqrt(max(sum(s * s for s in scores) / n - score * score, 0.0) / n)
     dp = 400 / math.log(10) / (p * (1 - p))
     return diff, 1.96 * se * dp
 
@@ -318,7 +324,7 @@ def _budget(playouts: int, args: argparse.Namespace) -> Budget:
 def _report(res: MatchResult, label: str) -> tuple[str, str]:
     n = len(res.games)
     s = sum(r for r, _ in res.games)
-    d, ci = elo_diff(s / n, n)
+    d, ci = elo_diff([r for r, _ in res.games])
     return label, (f"{s}/{n} ({100 * s / n:.1f} %), Elo diff {d:+.0f} +/- {ci:.0f}, "
                    f"playouts/move {res.mean_playouts(True):.0f} vs {res.mean_playouts(False):.0f}")
 
@@ -391,7 +397,7 @@ def main() -> None:
             res = run_match(spec, args.games, args.workers, desc=f"vs {label}")
             s = sum(r for r, _ in res.games)
             pgns += [g for _, g in res.games]
-            d, ci = elo_diff(s / len(res.games), len(res.games))
+            d, ci = elo_diff([r for r, _ in res.games])
             line = (f"{s}/{len(res.games)} ({100 * s / len(res.games):.1f} %) -> {elo + d:.0f} +/- {ci:.0f}, "
                     f"playouts/move {res.mean_playouts(True):.0f}, engine {res.engine_nps() / 1e3:.0f} kn/s")
             logger.info("vs %s: %s", label, line)
@@ -417,7 +423,7 @@ def main() -> None:
             label, line = _report(res, f"temp {temp:g} vs {args.baseline:g}")
             logger.info("%s: %s", label, line)
             summ.append((label, line))
-            d, ci = elo_diff(res.score(), len(res.games))
+            d, ci = elo_diff([r for r, _ in res.games])
             if d - ci > best[0]:  # only a significant gain beats the baseline
                 best = (d - ci, temp)
         why = ("no temperature beat the baseline significantly" if best[1] == args.baseline

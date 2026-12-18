@@ -359,8 +359,8 @@ class SelfPlayStream(IterableDataset):  # type: ignore[type-arg]
     """Infinite random batches from the newest self-play chunks holding `window` positions.
 
     Counted in positions, not chunks: chunk size varies with game length and resignations.
-    The value target mixes the game result with the root search value by `q_ratio`
-    (Leela's q_ratio), which cuts the noise of results in a draw-heavy buffer.
+    The value target mixes the chunk's label (Stockfish eval, or the game result when
+    unlabelled) with the root search value by `q_ratio` (Leela's q_ratio).
     """
 
     def __init__(self, buffer_dir: Path, batch_size: int, window: int, q_ratio: float = 0.0,

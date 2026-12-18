@@ -404,7 +404,8 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--mix", type=float, default=0.5, help="P(self-play batch) when both are given")
     ap.add_argument("--window", type=int, default=300_000, help="newest self-play positions to sample")
     ap.add_argument("--q-ratio", type=float, default=0.0,
-                    help="self-play value target = q_ratio * search value + (1 - q_ratio) * game result")
+                    help="self-play value target = q_ratio * search value + (1 - q_ratio) * chunk label "
+                         "(Stockfish eval or game result)")
     ap.add_argument("--out", default=f"{CKPT_DIR}/sup")
     ap.add_argument("--resume", help="continue a run (model + optimizer + step)")
     ap.add_argument("--init", help="start from these weights (new optimizer, non-strict)")

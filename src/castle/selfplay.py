@@ -7,8 +7,10 @@ fast search without noise and are not recorded. Full searches always spend
 their whole budget so every target has the same quality; fast searches past
 the sampling plies stop once no other move can overtake the best one.
 
-`loop`: generate with the current best net -> train on the replay window ->
-gate the candidate against the best -> promote unless it is significantly worse.
+`loop`: generate with the current best net -> label values with Stockfish ->
+train on the replay window -> gate the candidate against the best -> promote
+unless it is significantly worse; stop if the anchor match against the initial
+net shows a significant loss.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import argparse
 import json
 import math
 import multiprocessing as mp
+import os
 from concurrent.futures import ProcessPoolExecutor
 import random
 import shutil
@@ -95,7 +98,7 @@ def _finish(g: _Game, final: chess.Board) -> list[dict[str, Any]]:
         s["q"] = r["q"]
         s["ml"] = np.float32(-1 if g.adjudicated else total - ply)  # -1 is masked out of the loss
         future_labels(board, moves[ply:ply + MAX_PLAN], s)
-        s.update(sq=r["sq"], glob=r["glob"], legal=r["legal"], pol_idx=r["pol_idx"], pol_p=r["pol_p"])
+        s.update(sq=r["sq"], glob=r["glob"], legal=r["legal"], pol_idx=r["pol_idx"], pol_p=r["pol_p"], fen=r["fen"])
         out.append(s)
     return out
 
@@ -114,7 +117,12 @@ def _write_chunk(samples: list[dict[str, Any]], path: Path) -> None:
         "threat": np.stack([s["threat"] for s in samples]).astype(np.uint8),
         "threat_valid": np.array([s["threat_valid"] for s in samples], np.uint8),
         "pv": np.stack([s["pv"] for s in samples]).astype(np.int16),
+        "fen": np.array([s["fen"] for s in samples]),  # for Stockfish value labels
     }
+    _save_npz(arr, path)
+
+
+def _save_npz(arr: dict[str, Any], path: Path) -> None:
     tmp = path.with_name(path.name + ".tmp")  # must not match the buffer's *.npz glob
     with open(tmp, "wb") as f:  # a file handle stops np.savez from appending ".npz"
         np.savez(f, **arr)
@@ -207,7 +215,7 @@ def generate(ckpt: str, out_dir: str, n_games: int, cfg: SelfPlayConfig, seed: i
                 pol_p = np.zeros(POLICY_TOPK, np.float32)
                 pol_idx[: len(top)] = idx[top]
                 pol_p[: len(top)] = N[top] / N[top].sum()
-                g.records.append({"ply": len(board.move_stack), "board": board.copy(stack=False),
+                g.records.append({"ply": len(board.move_stack), "board": board.copy(stack=False), "fen": board.fen(),
                                   "sq": sq, "glob": glob, "legal": legal_padded(idx),
                                   "pol_idx": pol_idx, "pol_p": pol_p, "q": wdl.astype(np.float32)})
 
@@ -295,6 +303,53 @@ def generate_parallel(ckpt: str, out_dir: str, n_games: int, workers: int, cfg: 
     return total
 
 
+def label_values(files: list[Path], stockfish: str, nodes: int, threads: int) -> None:
+    """Replace the chunks' game-result value targets with Stockfish evaluations, in place.
+
+    About 1k games a generation are far too few to learn values from outcomes. In the first
+    loop the RL net predicted held-out game results no better than the supervised net while
+    its WDL drifted 50 % further from Stockfish's labels, and it lost about 100 Elo in 6
+    generations. Self-play still chooses the positions and the policy targets; Stockfish labels
+    them as in the supervised data (same cp -> WDL model), DAgger-style.
+    """
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import chess.engine
+
+    from .data import LabelConfig, encode_score, score_to_wdl
+
+    lc = LabelConfig()
+    chunks = [dict(np.load(f)) for f in files]
+    fens = [str(f) for c in chunks for f in c["fen"]]
+    wdl = np.empty((len(fens), 3), np.float32)
+    lock = threading.Lock()
+
+    with log.Bar("stockfish labels", len(fens), "pos") as bar:
+        def work(t: int) -> None:
+            eng = chess.engine.SimpleEngine.popen_uci(stockfish)
+            try:
+                eng.configure({"Threads": 1, "Hash": 32})
+                for i in range(t, len(fens), threads):
+                    b = chess.Board(fens[i])
+                    s = eng.analyse(b, chess.engine.Limit(nodes=nodes))["score"].pov(b.turn)
+                    wdl[i] = score_to_wdl(encode_score(s.score(), s.mate()), lc)
+                    with lock:
+                        bar.advance()
+            finally:
+                eng.quit()
+
+        with ThreadPoolExecutor(threads) as ex:
+            list(ex.map(work, range(threads)))  # list() re-raises worker errors
+
+    off = 0
+    for f, c in zip(files, chunks):
+        n = len(c["fen"])
+        c["wdl"] = wdl[off:off + n]
+        off += n
+        _save_npz(c, f)
+
+
 # ------------------------------------------------------------- RL loop
 
 
@@ -313,6 +368,9 @@ def rl_loop(args: argparse.Namespace) -> None:
     fresh: dict[str, Any] = {"gen": 0, "promotions": 0, "history": []}
     state: dict[str, Any] = json.loads(state_f.read_text()) if state_f.exists() else fresh
     cfg = _sp_config(args)
+    if args.sf_nodes and not Path(args.stockfish).is_file():
+        raise SystemExit(f"Stockfish not found at {args.stockfish} (see COMMANDS.md step 2), "
+                         "or pass --sf-nodes 0 to train values on game results")
     live = _start_watch(args, work)
     if args.gate_games > 2 * len(OPENINGS):
         logger.warning("--gate-games %d > 2 x %d openings: deterministic gate games will repeat",
@@ -337,6 +395,11 @@ def rl_loop(args: argparse.Namespace) -> None:
                                       args.device, live)
             state.update(selfplay_done=gen, selfplay_stats={k: float(v) for k, v in stats.items()})
             _calibrate_resign(state, stats, cfg.resign_q)
+            _write_json(state_f, state)
+        if args.sf_nodes and state.get("label_done") != gen:  # rerun after Ctrl+C relabels the whole generation
+            phase("labelling", gen)
+            label_values(sorted(buf.glob(f"g{gen:04d}_*.npz")), args.stockfish, args.sf_nodes, args.sf_threads)
+            state["label_done"] = gen
             _write_json(state_f, state)
         phase("training", gen)
 
@@ -377,8 +440,9 @@ def rl_loop(args: argparse.Namespace) -> None:
             gate = Budget.fixed(args.gate_playouts)
             spec = MatchSpec(str(candidate), gate, b_ckpt=str(best), b_budget=gate, device=args.device,
                              concurrent=math.ceil(args.gate_games / args.workers))  # all games at once
-            score = run_match(spec, args.gate_games, args.workers, seed=gen, desc=f"gate g{gen:04d}").score()
-            elo, hw = elo_diff(score, args.gate_games)
+            res = run_match(spec, args.gate_games, args.workers, seed=gen, desc=f"gate g{gen:04d}")
+            score = res.score()
+            elo, hw = elo_diff([r for r, _ in res.games])
             promoted = elo + hw >= 0
             logger.info("gate: candidate scored %.1f %% (Elo %+.0f +/- %.0f) -> %s", 100 * score, elo, hw,
                         "PROMOTED" if promoted else "kept best (significantly worse)")
@@ -389,13 +453,19 @@ def rl_loop(args: argparse.Namespace) -> None:
             shutil.copy(candidate, best.with_suffix(".tmp"))
             best.with_suffix(".tmp").replace(best)  # atomic: Ctrl+C never leaves a half-written best.pt
             state["promotions"] += 1
-        anchor_score = _anchor(args, best, gen)
+        anchor = _anchor(args, best, gen)
         state["gen"] = gen + 1
         state.setdefault("history", []).append({"gen": gen, "gate_score": score, "promoted": promoted,
-                                                "anchor_score": anchor_score,
+                                                "anchor_score": anchor and anchor[0],
                                                 **{k: float(v) for k, v in stats.items()}})
         _write_json(state_f, state)
         logger.info("gen %d stats: %s", gen, ", ".join(f"{k}={v:g}" for k, v in stats.items()))
+        # The gate passes anything not clearly worse than its neighbour, so small losses can
+        # add up over generations. The anchor sees the sum: stop instead of burning hours.
+        if anchor and anchor[1] < 0:
+            logger.error("anchor: best.pt is significantly weaker than %s, stopping. Rerunning resumes "
+                         "the loop as is; change the recipe (or start a new --work) first.", args.init)
+            break
 
     log.summary("self-play loop complete", [
         ("generations", f"{state['gen']} total, {state['promotions']} promoted"),
@@ -406,9 +476,11 @@ def rl_loop(args: argparse.Namespace) -> None:
     phase("finished", state["gen"])
 
 
-def _anchor(args: argparse.Namespace, best: Path, gen: int) -> float | None:
+def _anchor(args: argparse.Namespace, best: Path, gen: int) -> tuple[float, float] | None:
     """Every --anchor-every generations, match best.pt against --init: the gate only compares
-    neighbours and cannot resolve small per-generation changes, so drift shows up here."""
+    neighbours and cannot resolve small per-generation changes, so drift shows up here.
+
+    Returns (score, upper end of the 95 % Elo interval)."""
     if not args.anchor_every or not args.gate_games or gen % args.anchor_every:
         return None
     from .match import MatchSpec, elo_diff, run_match
@@ -417,10 +489,10 @@ def _anchor(args: argparse.Namespace, best: Path, gen: int) -> float | None:
     b = Budget.fixed(args.gate_playouts)
     spec = MatchSpec(str(best), b, b_ckpt=str(args.init), b_budget=b, device=args.device,
                      concurrent=math.ceil(args.gate_games / args.workers))
-    score = run_match(spec, args.gate_games, args.workers, seed=10**6 + gen, desc=f"anchor g{gen:04d}").score()
-    elo, hw = elo_diff(score, args.gate_games)
-    logger.info("anchor: best vs init %.1f %% (Elo %+.0f +/- %.0f)", 100 * score, elo, hw)
-    return score
+    res = run_match(spec, args.gate_games, args.workers, seed=10**6 + gen, desc=f"anchor g{gen:04d}")
+    elo, hw = elo_diff([r for r, _ in res.games])
+    logger.info("anchor: best vs init %.1f %% (Elo %+.0f +/- %.0f)", 100 * res.score(), elo, hw)
+    return res.score(), elo + hw
 
 
 def _reset_weights(latest: Path, best: Path) -> None:
@@ -533,9 +605,17 @@ def _main() -> None:
     # 5e-5 sits between the two, and the warmup protects the fresh optimizer of generation 0.
     loop.add_argument("--lr", type=float, default=5e-5)
     loop.add_argument("--warmup", type=int, default=200, help="warmup steps at the start of the RL run")
-    # Value target = q_ratio * search value + (1 - q_ratio) * game result. Leela's q_ratio
-    # (lczero-training); 0.2 is the value its published runs used.
-    loop.add_argument("--q-ratio", type=float, default=0.2)
+    # 100k nodes: about 85 ms a position on one core, so a 31k-position generation labels in
+    # about 3 min on 16 threads against about 67 min of self-play.
+    loop.add_argument("--sf-nodes", type=int, default=100_000,
+                      help="Stockfish nodes per value label, 0 = learn values from game results")
+    loop.add_argument("--sf-threads", type=int, default=max(1, (os.cpu_count() or 2) - 4),
+                      help="single-threaded Stockfish processes labelling in parallel")
+    loop.add_argument("--stockfish", default="tools/stockfish/stockfish-linux-x86-64-universal")
+    # Value target = q_ratio * search value + (1 - q_ratio) * label (Stockfish, or the game result
+    # with --sf-nodes 0, where Leela's 0.2 cuts the noise of results). Stockfish already sees
+    # further than a 400-playout search, so mixing in search values only adds the net's own bias.
+    loop.add_argument("--q-ratio", type=float, default=0.0)
     loop.add_argument("--train-workers", type=int, default=4)
     loop.add_argument("--data", default="data/evals",
                       help="also mix in supervised shards (keeps the net anchored), '' for none")

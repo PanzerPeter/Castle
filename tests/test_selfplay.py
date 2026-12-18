@@ -45,3 +45,31 @@ def test_rejected_gate_resets_training_weights_but_keeps_step(tmp_path):
     ck = torch.load(latest, weights_only=False)
     assert torch.equal(ck["model"]["w"], torch.zeros(2))
     assert ck["step"] == 7 and ck["optim"] == ["state"]
+
+
+def test_stockfish_labels_replace_only_the_value_target(tmp_path):
+    from pathlib import Path
+
+    import pytest
+
+    from castle.selfplay import label_values
+
+    sf = Path("tools/stockfish/stockfish-linux-x86-64-universal")
+    if not sf.is_file():
+        pytest.skip("Stockfish not installed")
+    ckpt = tmp_path / "m.pt"
+    save_checkpoint(ckpt, ChessNet(ModelConfig(d=32, layers=1, heads=2)))
+    buf = tmp_path / "buf"
+    cfg = SelfPlayConfig(concurrent=2, playouts_full=4, playouts_fast=2, p_full=1.0, max_plies=2, chunk_games=1)
+    generate(str(ckpt), str(buf), 2, cfg, 0, "t", "cpu")
+    files = sorted(buf.glob("*.npz"))
+    before = [dict(np.load(f)) for f in files]
+    assert all((b["wdl"] == [0, 1, 0]).all() for b in before)  # ply-capped: one-hot draws
+
+    label_values(files, str(sf), 2000, 2)
+    for f, b in zip(files, before):
+        a = dict(np.load(f))
+        assert a.keys() == b.keys()
+        assert np.allclose(a["wdl"].sum(1), 1) and (a["wdl"].max(1) < 1).all()  # graded, not one-hot
+        assert all((a[k] == b[k]).all() for k in a if k != "wdl")
+    assert len(SelfPlayStream(buf, 4, window=10**6)._load()["fen"]) == 4
